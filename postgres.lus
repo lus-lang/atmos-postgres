@@ -783,9 +783,6 @@ end
 
 -- Runs one statement through the extended protocol. Returns the rows or the
 -- command tag, the error, and whether a second attempt may succeed.
--- Like every function here that declares a to-be-closed variable, it
--- returns the values of locals, because a call in the return statement of
--- such a function returns an extra value in Lus 2.0.0-dev.
 local function attempt(conn, sql, collect, params, n, binary)
     local guard <close> = enter(conn)
     local w = conn.out
@@ -1016,24 +1013,21 @@ function Connection:transaction(fn)
     local point = `lus_savepoint_$depth`
     simple(self, depth == 0 and "BEGIN" or `SAVEPOINT $point`)
     self.depth = depth + 1
-    local results
-    do
-        local state <close> = setmetatable({ conn = self, done = false }, Transaction)
-        results = table.pack(catch fn(self))
-        self.depth = depth
-        if results[1] then
-            state.done = true
-            local tag = simple(self, depth == 0 and "COMMIT" or `RELEASE SAVEPOINT $point`)
-            if tag == "ROLLBACK" then
-                fail("25P02", "the transaction was rolled back because a statement in it failed")
-            end
-        else
-            if self.sock and not self.busy then
-                catch simple(self, depth == 0 and "ROLLBACK" or `ROLLBACK TO SAVEPOINT $point; RELEASE SAVEPOINT $point`)
-            end
-            state.done = true
-            error(results[2], 0)
+    local state <close> = setmetatable({ conn = self, done = false }, Transaction)
+    local results = table.pack(catch fn(self))
+    self.depth = depth
+    if results[1] then
+        state.done = true
+        local tag = simple(self, depth == 0 and "COMMIT" or `RELEASE SAVEPOINT $point`)
+        if tag == "ROLLBACK" then
+            fail("25P02", "the transaction was rolled back because a statement in it failed")
         end
+    else
+        if self.sock and not self.busy then
+            catch simple(self, depth == 0 and "ROLLBACK" or `ROLLBACK TO SAVEPOINT $point; RELEASE SAVEPOINT $point`)
+        end
+        state.done = true
+        error(results[2], 0)
     end
     return table.unpack(results, 2, results.n)
 end
@@ -1253,8 +1247,7 @@ function Connection:copy_from(sql, source)
     if err then
         error(err, 0)
     end
-    local count = affected(tag)
-    return count
+    return affected(tag)
 end
 
 local Chunks = {

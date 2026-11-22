@@ -28,4 +28,3 @@ lus doc postgres.lus       # print the reference
 - Prose follows the `lus-writing` skill, which `lus agents init` installs and https://lus.dev/agents/skills/lus-writing/SKILL.md serves. In particular, prose has no dashes or semicolons and never names the Roblox Lua dialect.
 - Every bug fix comes with a test that fails without it.
 - Every wait for the server is a plain blocking call, which suspends a detached coroutine. A stream such as `listen` is an iterator whose steps wait.
-- A function that declares a `<close>` variable returns the values of locals. A call in its `return` statement returns an extra value in Lus 2.0.0-dev, which `transaction` and the pool avoid by closing the variable in an inner block.
