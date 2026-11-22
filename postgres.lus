@@ -80,7 +80,9 @@ end
 --- for a message that breaks the protocol, `"28P01"` for a missing or a
 --- refused password, `"55006"` for a call on a connection that another
 --- coroutine is using, and `"25P02"` for a commit of a transaction in which
---- a statement failed.
+--- a statement failed. An error with the code `"08001"` or `"08006"` has the
+--- field `timeout` set to `true` when a wait ran out of the `timeout` of
+--- the connection.
 --- @param value any The value to test.
 --- @return boolean True for an error object of `postgres`.
 function M.iserror(value)
@@ -134,9 +136,15 @@ local function drop(conn)
     end
 end
 
+-- Raises the error of a lost connection. `reason` is the error object of
+-- the failed socket operation, or nil when the server ended the stream.
 local function lost(conn, reason)
     drop(conn)
-    fail("08006", `the connection to the server is lost: $(reason or "the server closed it")`)
+    local err = client_error("08006", `the connection to the server is lost: $(tostring(reason or "the server closed it"))`)
+    if reason and reason.code == "timeout" then
+        err.timeout = true
+    end
+    error(err, 0)
 end
 
 local function read_body(conn, len)
@@ -320,13 +328,17 @@ local function flush(conn)
     if n == 0 then
         return
     end
-    local data = vector.create(n)
-    vector.copy(data, 0, w.buf, 0, n)
+    local buf = w.buf
     w.n = 0
-    if #w.buf > 65536 then
+    if #buf > 65536 then
         w.buf = vector.create(1024)
     end
-    send(conn, data)
+    -- The exchange holds the connection, so nothing writes to the buffer
+    -- while its first `n` bytes go out.
+    local ok, err = conn.sock:send(buf, 1, n)
+    if not ok then
+        lost(conn, err)
+    end
 end
 
 local function put_text_message(w, kind, text)
@@ -1054,7 +1066,7 @@ local function next_notification(conn)
         conn.busy = true
         if conn.timeout then
             conn.untimed = true
-            conn.sock:settimeout(-1)
+            conn.sock:settimeout(nil)
         end
         conn.listening = true
         while #queue == 0 do
@@ -1331,7 +1343,7 @@ local function authenticate(conn, cfg, body, scram)
         vector.copy(salted, 0, vector.fromstring(inner))
         vector.copy(salted, 32, body, 4, 4)
         local digest = string.transcode(crypto.hash("md5", salted), "binary", "hex")
-        password_message(conn, vector.fromstring(`md5$digest` .. "\0"))
+        password_message(conn, vector.fromstring(`md5$digest\0`))
     elseif method == 10 then
         local offered = vector.tostring(body, 4, #body, "lossy")
         if not ("\0" .. offered):find("\0SCRAM-SHA-256\0", 1, true) then
@@ -1399,30 +1411,65 @@ local function tls_options(cfg)
     return options
 end
 
+-- Raises the error of a connection that cannot be established. `cause` is
+-- a message, or the error object of a failed socket operation.
+local function refuse(cfg, cause)
+    local message = tostring(cause)
+    if message:sub(1, 18) ~= "cannot connect to " then
+        message = `cannot connect to $(cfg.host):$(cfg.port): $message`
+    end
+    local err = client_error("08001", message)
+    if type(cause) == "table" and cause.code == "timeout" then
+        err.timeout = true
+    end
+    error(err, 0)
+end
+
+-- Opens the socket of a connection and starts TLS on it according to
+-- `sslmode`. The timeout bounds the connection and every wait after it.
 local function open_socket(cfg)
     if cfg.sslmode ~= "disable" and cfg.sslnegotiation == "direct" then
         local options = tls_options(cfg)
         options.alpn = { "postgresql" }
         options.timeout = cfg.timeout
-        return network.tls.connect(cfg.host, cfg.port, options), true
+        local sock, err = network.tls.connect(cfg.host, cfg.port, options)
+        if sock == nil then
+            refuse(cfg, err)
+        end
+        if sock:tlsinfo().alpn ~= "postgresql" then
+            sock:close()
+            refuse(cfg, "the server did not choose the protocol postgresql in the TLS handshake")
+        end
+        return sock, true
     end
-    local sock = network.tcp.connect(cfg.host, cfg.port)
+    local sock, err = network.tcp.connect(cfg.host, cfg.port, cfg.timeout and { timeout = cfg.timeout })
+    if sock == nil then
+        refuse(cfg, err)
+    end
     local pending <close> = setmetatable({ sock = sock }, Opening)
-    if cfg.timeout then
-        sock:settimeout(cfg.timeout)
-    end
     local secure = false
     if cfg.sslmode ~= "disable" then
-        sock:send(SSL_REQUEST)
-        local reply = sock:receive(1)
-        local answer = reply and vector.get(reply, 0)
+        local reply
+        local sent, failure = sock:send(SSL_REQUEST)
+        if sent then
+            reply, failure = sock:receive(1)
+        end
+        if reply == nil then
+            refuse(cfg, failure)
+        end
+        local answer = #reply == 1 and vector.get(reply, 0)
         if answer == 83 then
-            sock:starttls(tls_options(cfg))
+            -- A failed handshake closes the socket.
+            local started
+            started, failure = sock:starttls(tls_options(cfg))
+            if started == nil then
+                refuse(cfg, failure)
+            end
             secure = true
         elseif answer ~= 78 then
-            error("the server gave an invalid answer to the TLS request", 0)
+            refuse(cfg, "the server gave an invalid answer to the TLS request")
         elseif cfg.sslmode ~= "prefer" then
-            error(`the server does not offer TLS, which sslmode $(cfg.sslmode) requires`, 0)
+            refuse(cfg, `the server does not offer TLS, which sslmode $(cfg.sslmode) requires`)
         end
     end
     pending.sock = nil
@@ -1470,6 +1517,9 @@ end
 local function open(cfg)
     local ok, sock, secure = catch open_socket(cfg)
     if not ok then
+        if getmetatable(sock) == PostgresError then
+            error(sock, 0)
+        end
         fail("08001", `cannot connect to $(cfg.host):$(cfg.port): $(tostring(sock))`)
     end
     local conn = setmetatable({
@@ -1900,7 +1950,7 @@ end
 --- - `sslmode`, one of `"disable"`, `"prefer"`, `"require"`, and `"verify-full"`. `"disable"` never uses TLS. `"prefer"`, the default, uses TLS when the server offers it. `"require"` fails when the server offers none. Both accept any certificate. `"verify-full"` requires TLS and a certificate that chains to a trusted authority and names the host.
 --- - `sslnegotiation`, which is `"postgres"` to ask for TLS inside the protocol, the default, or `"direct"` to start with a TLS handshake, as PostgreSQL 17 accepts.
 --- - `tls`, a table of client options of `network.tls`, such as `ca` for a private certificate authority and `cert` and `key` for a client certificate.
---- - `timeout`, the seconds that each wait for the server may take, the connection included. A query that waits longer raises the timeout error of the socket, such as `"receive timeout"`, and discards the connection. The default is no limit.
+--- - `timeout`, the seconds that the connection to the server, the TLS handshake, and then each wait for the server may take. A connection or a query that waits longer raises an error object whose `timeout` field is `true`, with the code `"08001"` for the connection and `"08006"` for a query, which discards its connection. The default is no limit.
 --- - `application_name`, and `parameters`, a table of further run-time parameters for the session, such as `search_path`.
 --- - `pool`, the largest number of connections of a pool.
 --- - `statement_cache`, the number of prepared statements that each connection keeps, which defaults to 100. With 0 the connection prepares each statement for one use.

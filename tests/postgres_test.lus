@@ -12,7 +12,7 @@ local postgres = require("postgres")
 -- A fake server ---------------------------------------------------------
 --
 -- The server below speaks enough of the protocol for the tests: startup,
--- the answer to a TLS request, cleartext, MD5, and SCRAM-SHA-256
+-- the answer to a TLS request and TLS itself, cleartext, MD5, and SCRAM-SHA-256
 -- authentication, the simple and the extended query protocol, errors,
 -- LISTEN and NOTIFY, and COPY in both directions. It answers a statement
 -- from the `canned` table of its options, or runs it on an SQLite database
@@ -548,19 +548,35 @@ end
 local function serve(server, s)
     local sock = s.sock
     local settings = {}
+    if direct = server.options.direct then
+        -- Direct negotiation starts with the TLS handshake.
+        if not sock:starttls(direct) then
+            return
+        end
+        s.alpn = sock:tlsinfo().alpn
+    end
     while true do
         local len = vector.unpack(read_exact(sock, 4), 0, ">i4")
         local body = read_exact(sock, len - 4)
         local code = vector.unpack(body, 0, ">i4")
         if code == 80877103 then
             server.tls_requests = server.tls_requests + 1
-            local answer = server.options.tls or "N"
-            sock:send(answer)
-            if answer == "S" then
-                -- The client starts a TLS handshake, which this server
-                -- answers by closing the connection.
-                sock:receive(1)
-                return
+            local tls = server.options.tls or "N"
+            if type(tls) == "table" then
+                -- The session continues over TLS with the startup message.
+                sock:send("S")
+                if not sock:starttls(tls) then
+                    return
+                end
+                s.secure = true
+            else
+                sock:send(tls)
+                if tls == "S" then
+                    -- The client starts a TLS handshake, which this server
+                    -- answers by closing the connection.
+                    sock:receive(1)
+                    return
+                end
             end
         else
             assert(code == 196608, "unexpected protocol version")
@@ -812,7 +828,46 @@ local function a_refused_connection_is_an_error_test()
     local url = server.url
     Server.__close(server)
     local code, err = code_of(postgres.connect, url)
-    assert(code == "08001" and err.message:find("cannot connect to 127.0.0.1"))
+    assert(code == "08001" and err.message:find("^cannot connect to 127.0.0.1:%d+: Connection refused$"), err.message)
+    assert(err.timeout == nil)
+end
+
+local function a_timeout_bounds_the_connection_test()
+    -- A server that accepts connections and stays silent.
+    local listener <close> = network.tcp.bind("127.0.0.1", 0)
+    local _, port = listener:getsockname()
+    local held = {}
+    local accepting = spawn(function()
+        while true do
+            held[#held + 1] = listener:accept()
+        end
+    end)
+    local start_time = time.monotonic()
+    -- The answer to the TLS request never comes.
+    local code, err = code_of(postgres.connect, `postgres://ada@127.0.0.1:$port/app?connect_timeout=1`, { timeout = 0.05 })
+    assert(code == "08001" and err.timeout == true and err.message:find("receive timeout"), err.message)
+    -- The handshake of a direct negotiation never ends.
+    code, err = code_of(postgres.connect, `postgres://ada@127.0.0.1:$port/app?sslmode=require&sslnegotiation=direct`, { timeout = 0.05 })
+    assert(code == "08001" and err.timeout == true and err.message:find("TLS handshake timeout"), err.message)
+    -- The answer to the startup message never comes.
+    code, err = code_of(postgres.connect, `postgres://ada@127.0.0.1:$port/app?sslmode=disable`, { timeout = 0.05 })
+    assert(code == "08006" and err.timeout == true and err.message:find("receive timeout"), err.message)
+    assert((time.monotonic() - start_time):seconds() < 5)
+    coroutine.close(accepting)
+    for i = 1, #held do
+        held[i]:close()
+    end
+    -- The timeout reaches the connection itself.
+    local connect = network.tcp.connect
+    local seen
+    network.tcp.connect = function(host, to, options)
+        seen = options
+        return connect(host, to, options)
+    end
+    local server <close> = start()
+    local db <close> = postgres.connect(server.url, { timeout = 3 })
+    network.tcp.connect = connect
+    assert(seen and seen.timeout == 3)
 end
 
 -- TLS negotiation -------------------------------------------------------
@@ -835,8 +890,8 @@ end
 local function a_failed_handshake_is_an_error_test()
     local server <close> = start({ tls = "S" })
     local code, err = code_of(postgres.connect, `postgres://ada@127.0.0.1:$(server.port)/app?sslmode=require`)
-    assert(code == "08001" and err.message:find("TLS"), err.message)
-    assert(server.tls_requests == 1 and #server.startups == 0)
+    assert(code == "08001" and err.message:find("TLS handshake failed"), err.message)
+    assert(err.timeout == nil and server.tls_requests == 1 and #server.startups == 0)
 end
 
 -- A certificate authority and a certificate for localhost that exist for
@@ -873,71 +928,86 @@ AwEHoUQDQgAEia7KYrlRllmuPNM2Xfg7oHB/Wca+H/spa6Gl1wHxsfTaKS44bWZZ
 -----END EC PRIVATE KEY-----
 ]]
 
-local function pipe(source, sink)
-    while true do
-        local byte = source:receive(1)
-        if byte == nil or #byte == 0 then
-            break
-        end
-        sink:send(byte)
-    end
-    sink:close()
-end
+local SERVER_TLS = { server = true, cert = TEST_CERT, key = TEST_KEY }
 
--- Serves the answer of a PostgreSQL server to a TLS request, then joins the
--- client to an HTTPS server, which completes the handshake. Raw sockets
--- have no server side of TLS, so the session ends after the handshake.
-local function with_tls_front(body)
-    local https = network.tcp.bind("127.0.0.1", 0)
-    local _, https_port = https:getsockname()
-    local serving = spawn(network.serve, https, function() return 200, "ok" end, { tls = { cert = TEST_CERT, key = TEST_KEY }, idle_timeout = 0.2 })
-    local front = network.tcp.bind("127.0.0.1", 0)
-    local _, port = front:getsockname()
-    local threads = {}
-    local accepting = spawn(function()
-        while true do
-            local client = front:accept()
-            assert(vector.unpack(client:receive(8), 4, ">i4") == 80877103)
-            client:send("S")
-            local upstream = network.tcp.connect("127.0.0.1", https_port)
-            threads[#threads + 1] = spawn(function() catch pipe(client, upstream) end)
-            threads[#threads + 1] = spawn(function() catch pipe(upstream, client) end)
-        end
+local function a_session_runs_over_tls_test()
+    local server <close> = start({ tls = SERVER_TLS, auth = "scram" })
+    local url = `postgres://ada:secret@localhost:$(server.port)/app?sslmode=verify-full`
+    local db <close> = postgres.connect(url, { tls = { ca = TEST_CA } })
+    assert(db.secure == true and server.tls_requests == 1 and server.sessions[1].secure)
+    db:exec("create table t (id integer primary key, body text)")
+    -- A value larger than one TLS record goes both ways.
+    local big = string.rep("0123456789abcdef", 8192)
+    assert(db:run("insert into t values ($1, $2)", 1, big) == 1)
+    assert(db:query("select body from t where id = $1", 1)[1].body == big)
+    db:transaction(function(tx)
+        tx:run("insert into t values ($1, $2)", 2, "two")
     end)
-    local ok, err = catch body(port)
-    coroutine.close(accepting)
-    coroutine.close(serving)
-    for i = 1, #threads do
-        coroutine.close(threads[i])
-    end
-    front:close()
-    https:close()
-    if not ok then
-        error(err, 0)
-    end
+    assert(#db:query("select id from t") == 2)
 end
 
 local function sslmode_verify_full_checks_the_certificate_test()
-    with_tls_front(function(port)
-        local url = `postgres://ada@localhost:$port/app?sslmode=verify-full`
-        local code, err = code_of(postgres.connect, url)
-        assert(code == "08001" and err.message:find("certificate verification failed"), err.message)
-        code, err = code_of(postgres.connect, url, { tls = { ca = TEST_CA, servername = "other.test" } })
-        assert(code == "08001" and err.message:find("certificate verification failed"), err.message)
-        -- With the authority the handshake succeeds. The server behind it
-        -- speaks HTTP, so the session fails after TLS has started.
-        code, err = code_of(postgres.connect, url, { tls = { ca = TEST_CA } })
-        assert(code == "08P01" or code == "08006", err.message)
-    end)
+    local server <close> = start({ tls = SERVER_TLS })
+    local url = `postgres://ada@localhost:$(server.port)/app?sslmode=verify-full`
+    -- The authorities of the system do not know the test certificate.
+    local code, err = code_of(postgres.connect, url)
+    assert(code == "08001" and err.message:find("certificate verification failed for localhost"), err.message)
+    code, err = code_of(postgres.connect, url, { tls = { ca = TEST_CA, servername = "other.test" } })
+    assert(code == "08001" and err.message:find("certificate verification failed for other.test"), err.message)
+    assert(#server.startups == 0)
+    local db <close> = postgres.connect(url, { tls = { ca = TEST_CA } })
+    assert(db.secure and db:query("select 1 as one")[1].one == 1)
 end
 
 local function sslmode_require_accepts_any_certificate_test()
-    with_tls_front(function(port)
-        local code, err = code_of(postgres.connect, `postgres://ada@localhost:$port/app?sslmode=require`)
-        assert(code == "08P01" or code == "08006", err.message)
-        code, err = code_of(postgres.connect, `postgres://ada@localhost:$port/app`)
-        assert(code == "08P01" or code == "08006", err.message)
+    local server <close> = start({ tls = SERVER_TLS })
+    do
+        local db <close> = postgres.connect(`postgres://ada@127.0.0.1:$(server.port)/app?sslmode=require`)
+        assert(db.secure and db:query("select 1 as one")[1].one == 1)
+    end
+    -- The default sslmode uses the TLS that the server offers.
+    local db <close> = postgres.connect(`postgres://ada@127.0.0.1:$(server.port)/app`)
+    assert(db.secure and db:query("select 2 as two")[1].two == 2)
+    assert(server.tls_requests == 2)
+end
+
+local function a_pool_and_a_listener_run_over_tls_test()
+    local server <close> = start({ tls = SERVER_TLS })
+    local pool <close> = postgres.connect(`postgres://ada@localhost:$(server.port)/app?sslmode=verify-full`, {
+        tls = { ca = TEST_CA }, pool = 2,
+    })
+    local listener = spawn(function()
+        for channel, payload in pool:listen("events") do
+            return `$channel=$payload`
+        end
     end)
+    pump(function() return next(server.listeners) ~= nil end)
+    pool:notify("events", "over TLS")
+    local ok, got = coroutine.resume(listener)
+    assert(ok and got == "events=over TLS", tostring(got))
+    for i = 1, #server.sessions do
+        assert(server.sessions[i].secure)
+    end
+end
+
+local function direct_negotiation_starts_with_tls_test()
+    local server <close> = start({ direct = { server = true, cert = TEST_CERT, key = TEST_KEY, alpn = { "postgresql" } } })
+    local url = `postgres://ada@localhost:$(server.port)/app?sslmode=verify-full&sslnegotiation=direct`
+    local db <close> = postgres.connect(url, { tls = { ca = TEST_CA } })
+    assert(db.secure == true and server.tls_requests == 0)
+    assert(server.sessions[1].alpn == "postgresql")
+    assert(db:query("select 1 as one")[1].one == 1)
+    local code, err = code_of(postgres.connect, url)
+    assert(code == "08001" and err.message:find("certificate verification failed for localhost"), err.message)
+end
+
+local function direct_negotiation_needs_the_protocol_test()
+    -- A TLS server that speaks another protocol chooses nothing through ALPN.
+    local server <close> = start({ direct = { server = true, cert = TEST_CERT, key = TEST_KEY, alpn = { "http/1.1" } } })
+    local url = `postgres://ada@localhost:$(server.port)/app?sslmode=require&sslnegotiation=direct`
+    local code, err = code_of(postgres.connect, url)
+    assert(code == "08001", err.message)
+    assert(#server.startups == 0)
 end
 
 -- Queries ---------------------------------------------------------------
@@ -1591,10 +1661,7 @@ local function a_listener_waits_longer_than_the_timeout_test()
         end
     end)
     pump(function() return next(server.listeners) ~= nil end)
-    -- The receive timeout of an idle socket is the clock of this test.
-    local idle <close> = network.tcp.connect("127.0.0.1", server.port)
-    idle:settimeout(0.2)
-    assert(not catch idle:receive(1))
+    coroutine.sleep(0.2)
     assert(coroutine.status(listener) == "suspended")
     other:notify("events", "late")
     local ok, payload = coroutine.resume(listener)
@@ -1736,8 +1803,8 @@ local function a_timeout_discards_the_connection_test()
     local server <close> = start({ canned = { ["select hold()"] = hold } })
     local db <close> = postgres.connect(server.url, { timeout = 0.05 })
     assert(db:query("select 1 as one")[1].one == 1)
-    local ok, err = catch db:query("select hold()")
-    assert(not ok and tostring(err):find("timeout"))
+    local code, err = code_of(db.query, db, "select hold()")
+    assert(code == "08006" and err.timeout == true and err.message:find("receive timeout"), err.message)
     assert(code_of(db.query, db, "select 1") == "08003")
     server.released = true
 end
