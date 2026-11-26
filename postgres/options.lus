@@ -1,0 +1,172 @@
+-- Reads connection URLs and options into the settings of a connection.
+
+local M = {}
+
+local function unescape(text)
+    return (text:gsub("%%(%x%x)", function(hex)
+        return string.char(tonumber(hex, 16))
+    end))
+end
+
+local OPTIONS = {
+    host = "string",
+    port = "number",
+    user = "string",
+    password = "string",
+    database = "string",
+    sslmode = "string",
+    sslnegotiation = "string",
+    tls = "table",
+    timeout = "number",
+    application_name = "string",
+    parameters = "table",
+    pool = "number",
+    statement_cache = "number",
+}
+
+local SSLMODES = { disable = true, prefer = true, require = true, ["verify-full"] = true }
+
+local function apply(cfg, options, level)
+    for name, value in pairs(options) do
+        local kind = OPTIONS[name]
+
+        if kind == nil then
+            error(`unknown option '$name'`, level)
+        end
+
+        if type(value) ~= kind then
+            error(`option '$name' must be a $kind`, level)
+        end
+
+        if name == "parameters" then
+            for k, v in pairs(value) do
+                cfg.parameters[k] = v
+            end
+        elseif name == "application_name" then
+            cfg.parameters.application_name = value
+        else
+            cfg[name] = value
+        end
+    end
+end
+
+local function apply_url(cfg, url, level)
+    local rest = url:match("^postgres://(.*)$") or url:match("^postgresql://(.*)$")
+
+    if rest == nil then
+        error("a connection URL must start with postgres:// or postgresql://", level)
+    end
+
+    local main, params = rest:match("^([^?]*)%??(.*)$")
+    local authority, path = main:match("^([^/]*)/?(.*)$")
+    local userinfo, address = authority:match("^(.*)@(.*)$")
+
+    if userinfo then
+        local user, password = userinfo:match("^([^:]*):?(.*)$")
+
+        if user ~= "" then
+            cfg.user = unescape(user)
+        end
+
+        if password ~= "" then
+            cfg.password = unescape(password)
+        end
+    else
+        address = authority
+    end
+
+    local host, port = address:match("^%[(.*)%]:?(%d*)$")
+
+    if host == nil then
+        host, port = address:match("^([^:]*):?(%d*)$")
+    end
+
+    if host == nil then
+        error(`invalid host in the connection URL '$address'`, level)
+    end
+
+    if host ~= "" then
+        cfg.host = unescape(host)
+    end
+
+    if port ~= "" then
+        cfg.port = math.tointeger(port)
+    end
+
+    if path ~= "" then
+        cfg.database = unescape(path)
+    end
+
+    for pair in params:gmatch("[^&]+") do
+        local name, value = pair:match("^([^=]*)=?(.*)$")
+        name, value = unescape(name), unescape(value)
+
+        if name == "sslmode" or name == "sslnegotiation" then
+            cfg[name] = value
+        elseif name == "connect_timeout" then
+            cfg.timeout = tonumber(value)
+        else
+            cfg.parameters[name] = value
+        end
+    end
+end
+
+local function configure(target, options, level)
+    local cfg = {
+        host = "localhost",
+        port = 5432,
+        user = "postgres",
+        sslmode = "prefer",
+        sslnegotiation = "postgres",
+        statement_cache = 100,
+        parameters = {},
+    }
+
+    if type(target) == "string" then
+        apply_url(cfg, target, level)
+    elseif type(target) == "table" then
+        apply(cfg, target, level)
+    else
+        error("bad argument #1 (a connection URL or a table of options expected)", level)
+    end
+
+    if options ~= nil then
+        if type(options) ~= "table" then
+            error("bad argument #2 (a table of options expected)", level)
+        end
+
+        apply(cfg, options, level)
+    end
+
+    cfg.database = cfg.database or cfg.user
+
+    if not SSLMODES[cfg.sslmode] then
+        error(`unknown sslmode '$(cfg.sslmode)'`, level)
+    end
+
+    if cfg.sslnegotiation ~= "postgres" and cfg.sslnegotiation ~= "direct" then
+        error(`unknown sslnegotiation '$(cfg.sslnegotiation)'`, level)
+    end
+
+    if math.type(cfg.port) ~= "integer" or cfg.port < 1 or cfg.port > 65535 then
+        error("option 'port' must be an integer from 1 to 65535", level)
+    end
+
+    if cfg.pool ~= nil and (math.type(cfg.pool) ~= "integer" or cfg.pool < 1) then
+        error("option 'pool' must be a positive integer", level)
+    end
+
+    if math.type(cfg.statement_cache) ~= "integer" or cfg.statement_cache < 0 then
+        error("option 'statement_cache' must be an integer of 0 or more", level)
+    end
+
+    if cfg.timeout ~= nil and cfg.timeout <= 0 then
+        cfg.timeout = nil
+    end
+
+    return cfg
+end
+
+M.configure = configure
+
+return M

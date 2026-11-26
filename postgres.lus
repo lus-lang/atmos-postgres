@@ -8,12 +8,37 @@
 --- `COMMIT`. `listen` iterates over the notifications of `NOTIFY`. `copy_from`
 --- and `copy_to` carry the data of `COPY`.
 ---
+--- The following example opens a pool, reads rows, and moves an amount
+--- between two accounts in one transaction.
+---
+--- ```lus nocheck
+--- local postgres = require("https://atmosp.here/2.0/postgres.lus")
+---
+--- local db = postgres.connect("postgres://app:secret@localhost/app", { pool = 10 })
+---
+--- for row in db:query("select id, name from users where age > $1", 30) do
+---     print(row.id, row.name)
+--- end
+---
+--- db:transaction(function(tx)
+---     tx:run("update accounts set balance = balance - $1 where id = $2", 10, 1)
+---     tx:run("update accounts set balance = balance + $1 where id = $2", 10, 2)
+--- end)
+--- ```
+---
+--- A connection and a pool have the methods `exec`, `query`, and
+--- `transaction` that the `migrate` package requires, so
+--- `migrate.up(db, "migrations")` applies migrations to a PostgreSQL
+--- database.
+---
 --- The client speaks version 3 of the frontend and backend protocol. It
 --- authenticates with SCRAM-SHA-256 without channel binding, MD5, or a
 --- cleartext password, whichever the server asks for, and starts TLS
 --- according to `sslmode`. Statements with parameters use the extended
 --- protocol, in which each connection keeps its parsed statements prepared
---- on the server.
+--- on the server. The client needs a runtime whose `network` library
+--- has TLS sockets and whose `crypto` library has `crypto.pbkdf2` and MD5 in
+--- `crypto.hash`.
 ---
 --- Every call that waits for the server is a suspension point. Inside a
 --- detached coroutine a query suspends that coroutine while the others run,
@@ -51,11 +76,17 @@
 --- @repository https://github.com/lus-lang/atmos-postgres
 --- @permission network:tcp Connects to the host and the port of the database server.
 
+local types = require("postgres.types")
+local configuration = require("postgres.options")
+
 local M = {}
 
 local PostgresError = {}
 PostgresError.__index = PostgresError
-PostgresError.__tostring = function(e) return e.message end
+
+PostgresError.__tostring = function(e)
+    return e.message
+end
 
 local function client_error(code, message)
     return setmetatable({ code = code, severity = "ERROR", message = message }, PostgresError)
@@ -91,8 +122,10 @@ end
 
 --- The value of a null element in an array, and a parameter that binds as
 --- `NULL`. `nil` binds as `NULL` as well.
-M.null = setmetatable({}, { __tostring = function() return "NULL" end })
+M.null = types.null
+
 local NULL = M.null
+local encode, encode_all from types
 
 -- Message types, as the byte that starts each message.
 local AUTHENTICATION <const> = 82
@@ -130,6 +163,7 @@ local EMPTY_NAMES = {}
 local function drop(conn)
     conn.inflight = false
     conn.partial = false
+
     if sock = conn.sock then
         conn.sock = nil
         sock:close()
@@ -140,32 +174,45 @@ end
 -- the failed socket operation, or nil when the server ended the stream.
 local function lost(conn, reason)
     drop(conn)
-    local err = client_error("08006", `the connection to the server is lost: $(tostring(reason or "the server closed it"))`)
-    if reason and reason.code == "timeout" then
+    local err = client_error(
+        "08006",
+        `the connection to the server is lost: $(reason or "the server closed it")`
+    )
+
+    if reason?.code == "timeout" then
         err.timeout = true
     end
+
     error(err, 0)
 end
 
 local function read_body(conn, len)
     local sock = conn.sock
+
     if len <= MAX_READ then
         local body, err = sock:receive(len)
+
         if body == nil or #body < len then
             lost(conn, err)
         end
+
         return body
     end
+
     local body = vector.create(len)
     local at = 0
+
     while at < len do
         local part, err = sock:receive(math.min(MAX_READ, len - at))
+
         if part == nil or #part == 0 then
             lost(conn, err)
         end
+
         vector.copy(body, at, part)
         at = at + #part
     end
+
     return body
 end
 
@@ -173,17 +220,22 @@ end
 -- while it waits for the head has consumed nothing.
 local function read_message(conn)
     local head, err = conn.sock:receive(5)
+
     if head == nil or #head < 5 then
         lost(conn, err)
     end
+
     local kind, len = vector.unpack(head, 0, ">Bi4")
+
     if len < 4 or len > conn.limit then
         drop(conn)
         fail("08P01", "the server sent a message with an invalid length")
     end
+
     if len == 4 then
         return kind, EMPTY
     end
+
     conn.partial = true
     local body = read_body(conn, len - 4)
     conn.partial = false
@@ -213,17 +265,22 @@ local FIELDS = {
 local function server_error(body)
     local e = { code = "XX000", severity = "ERROR", message = "" }
     local at = 0
+
     while true do
         local tag = vector.get(body, at)
+
         if tag == nil or tag == 0 then
             break
         end
+
         local text, after = cstring(body, at + 1)
         at = after
+
         if name = FIELDS[tag] then
             e[name] = text
         end
     end
+
     e.position = e.position and math.tointeger(e.position) or nil
     return setmetatable(e, PostgresError)
 end
@@ -233,11 +290,13 @@ end
 local function next_message(conn)
     while true do
         local kind, body = read_message(conn)
+
         if kind == NOTIFICATION then
             local pid = vector.unpack(body, 0, ">i4")
             local channel, after = cstring(body, 4)
             local queue = conn.notifications
             queue[#queue + 1] = { channel, (cstring(body, after)), pid }
+
             if conn.listening then
                 return kind, body
             end
@@ -254,30 +313,38 @@ end
 
 local function grow(w, need)
     local size = #w.buf
+
     repeat
         size = size * 2
     until size >= need
+
     vector.resize(w.buf, size)
 end
 
 local function put_vector(w, v)
     local len = #v
+
     if len == 0 then
         return
     end
+
     local n = w.n
+
     if n + len > #w.buf then
         grow(w, n + len)
     end
+
     vector.copy(w.buf, n, v)
     w.n = n + len
 end
 
 local function put_byte(w, byte)
     local n = w.n
+
     if n >= #w.buf then
         grow(w, n + 1)
     end
+
     vector.set(w.buf, n, byte)
     w.n = n + 1
 end
@@ -289,18 +356,22 @@ end
 
 local function put_i16(w, x)
     local n = w.n
+
     if n + 2 > #w.buf then
         grow(w, n + 2)
     end
+
     vector.pack(w.buf, n, ">I2", x)
     w.n = n + 2
 end
 
 local function put_i32(w, x)
     local n = w.n
+
     if n + 4 > #w.buf then
         grow(w, n + 4)
     end
+
     vector.pack(w.buf, n, ">i4", x)
     w.n = n + 4
 end
@@ -317,6 +388,7 @@ end
 
 local function send(conn, data)
     local ok, err = conn.sock:send(data)
+
     if not ok then
         lost(conn, err)
     end
@@ -325,17 +397,22 @@ end
 local function flush(conn)
     local w = conn.out
     local n = w.n
+
     if n == 0 then
         return
     end
+
     local buf = w.buf
     w.n = 0
+
     if #buf > 65536 then
         w.buf = vector.create(1024)
     end
+
     -- The exchange holds the connection, so nothing writes to the buffer
     -- while its first `n` bytes go out.
     local ok, err = conn.sock:send(buf, 1, n)
+
     if not ok then
         lost(conn, err)
     end
@@ -350,16 +427,21 @@ end
 local function constant(...)
     local w = { buf = vector.create(32), n = 0, start = 0 }
     local list = { ... }
+
     for i = 1, #list do
         local item = list[i]
+
         if type(item) == "table" then
             begin(w, item[1])
+
             for j = 2, #item do
                 put_byte(w, item[j])
             end
+
             finish(w)
         end
     end
+
     local out = vector.create(w.n)
     vector.copy(out, 0, w.buf, 0, w.n)
     return out
@@ -373,142 +455,6 @@ local SYNC = constant({ 83 })
 local TERMINATE = constant({ 88 })
 local COPY_DONE_MESSAGE = constant({ COPY_DONE })
 
--- Decoding --------------------------------------------------------------
-
-local function decode_bool(s)
-    return s == "t"
-end
-
-local function decode_integer(s)
-    return math.tointeger(s) or bigint(s)
-end
-
-local function decode_float(s)
-    if n = tonumber(s) then
-        return n * 1.0
-    end
-    if s == "NaN" then
-        return 0 / 0
-    end
-    return s:sub(1, 1) == "-" and -math.huge or math.huge
-end
-
-local function decode_numeric(s)
-    return decimal(s) or decode_float(s)
-end
-
-local function decode_bytea(s)
-    if s:sub(1, 2) == "\\x" then
-        return string.transcode(s:sub(3), "hex", "binary")
-    end
-    -- The escape format of servers that set bytea_output to escape.
-    local out = vector.create(#s)
-    local n, i, len = 0, 1, #s
-    while i <= len do
-        local c = s:byte(i)
-        if c == 92 then
-            if s:byte(i + 1) == 92 then
-                i = i + 2
-            else
-                c = tonumber(s:sub(i + 1, i + 3), 8)
-                i = i + 4
-            end
-        else
-            i = i + 1
-        end
-        vector.set(out, n, c)
-        n = n + 1
-    end
-    vector.resize(out, n)
-    return out
-end
-
-local function parse_instant(s)
-    local t = time.parse(s)
-    if to_instant = t.instant then
-        return to_instant(t)
-    end
-    return t
-end
-
-local function decode_time(s)
-    local last = s:byte(-1)
-    if last == nil or last < 48 or last > 57 then
-        return s
-    end
-    local ok, t = catch parse_instant(s)
-    return ok and t or s
-end
-
-local function identity(s)
-    return s
-end
-
--- Parses the array literal that starts at character `pos` of `s`, which is
--- an opening brace, and returns the table and the position after it.
-local function parse_array(s, pos, decode)
-    local out, n = {}, 0
-    pos = pos + 1
-    if s:sub(pos, pos) == "}" then
-        return out, pos + 1
-    end
-    while true do
-        local c = s:sub(pos, pos)
-        n = n + 1
-        if c == "{" then
-            out[n], pos = parse_array(s, pos, decode)
-        elseif c == '"' then
-            local parts = {}
-            pos = pos + 1
-            while true do
-                local at = s:find('[\\"]', pos)
-                if at == nil then
-                    error("unterminated array element", 0)
-                end
-                parts[#parts + 1] = s:sub(pos, at - 1)
-                if s:sub(at, at) == '"' then
-                    pos = at + 1
-                    break
-                end
-                parts[#parts + 1] = s:sub(at + 1, at + 1)
-                pos = at + 2
-            end
-            out[n] = decode(table.concat(parts))
-        else
-            local at = s:find("[,}]", pos)
-            if at == nil then
-                error("unterminated array", 0)
-            end
-            local text = s:sub(pos, at - 1)
-            if text == "NULL" then
-                out[n] = NULL
-            else
-                out[n] = decode(text)
-            end
-            pos = at
-        end
-        c = s:sub(pos, pos)
-        pos = pos + 1
-        if c ~= "," then
-            return out, pos
-        end
-    end
-end
-
-local function array_of(decode)
-    return function(s)
-        local start = 1
-        if s:sub(1, 1) == "[" then
-            -- Explicit bounds such as [0:2]= come before the first brace.
-            start = (s:find("=", 1, true) or 0) + 1
-        end
-        if s:sub(start, start) ~= "{" then
-            return s
-        end
-        return (parse_array(s, start, decode))
-    end
-end
-
 --- The decoders of column values, keyed by the OID of the column type.
 ---
 --- Each decoder receives the text that the server sent for one value and
@@ -516,42 +462,7 @@ end
 --- assigning a function to its OID, which applies to the connections opened
 --- afterwards and to the statements that open connections have yet to
 --- prepare. A type without a decoder gives a string.
-M.decoders = {
-    [16] = decode_bool,
-    [17] = decode_bytea,
-    [20] = decode_integer,
-    [21] = decode_integer,
-    [23] = decode_integer,
-    [26] = decode_integer,
-    [114] = fromjson,
-    [700] = decode_float,
-    [701] = decode_float,
-    [1082] = decode_time,
-    [1114] = decode_time,
-    [1184] = decode_time,
-    [1700] = decode_numeric,
-    [3802] = fromjson,
-    -- Arrays.
-    [199] = array_of(fromjson),
-    [1000] = array_of(decode_bool),
-    [1001] = array_of(decode_bytea),
-    [1003] = array_of(identity),
-    [1005] = array_of(decode_integer),
-    [1007] = array_of(decode_integer),
-    [1009] = array_of(identity),
-    [1014] = array_of(identity),
-    [1015] = array_of(identity),
-    [1016] = array_of(decode_integer),
-    [1021] = array_of(decode_float),
-    [1022] = array_of(decode_float),
-    [1028] = array_of(decode_integer),
-    [1115] = array_of(decode_time),
-    [1182] = array_of(decode_time),
-    [1185] = array_of(decode_time),
-    [1231] = array_of(decode_numeric),
-    [2951] = array_of(identity),
-    [3807] = array_of(fromjson),
-}
+M.decoders = types.decoders
 
 -- Reads a RowDescription and returns the column names and their decoders.
 local function describe(body)
@@ -559,24 +470,29 @@ local function describe(body)
     local names, decoders = {}, {}
     local decoder_of = M.decoders
     local at = 2
+
     for i = 1, count do
         local name, after = cstring(body, at)
         names[i] = name
         decoders[i] = decoder_of[vector.unpack(body, after + 6, ">i4")] or false
         at = after + 18
     end
+
     return names, decoders
 end
 
 local function read_row(body, names, decoders)
     local row = {}
     local at = 2
+
     for i = 1, math.min(#names, (vector.unpack(body, 0, ">I2"))) do
         local len = vector.unpack(body, at, ">i4")
         at = at + 4
+
         if len >= 0 then
             local text = vector.tostring(body, at, at + len)
             at = at + len
+
             if decode = decoders[i] then
                 row[names[i]] = decode(text)
             else
@@ -584,60 +500,8 @@ local function read_row(body, names, decoders)
             end
         end
     end
+
     return row
-end
-
--- Encoding --------------------------------------------------------------
-
-local Array = {}
-
-local function time_text(v)
-    if to_instant = v.instant then
-        v = to_instant(v)
-    end
-    return `$(v:format("%Y-%m-%d %H:%M:%S")).$(string.format("%06d", v:nanos() // 1000))+00`
-end
-
-local function float_text(v)
-    if v ~= v then
-        return "NaN"
-    elseif v == math.huge then
-        return "Infinity"
-    elseif v == -math.huge then
-        return "-Infinity"
-    end
-    return tostring(v)
-end
-
-local function array_text(list)
-    local parts = {}
-    for i = 1, list.n or #list do
-        local v = list[i]
-        local t = type(v)
-        if v == nil or v == NULL then
-            parts[i] = "NULL"
-        elseif t == "number" then
-            parts[i] = math.type(v) == "float" and float_text(v) or tostring(v)
-        elseif t == "boolean" then
-            parts[i] = v and "t" or "f"
-        elseif t == "table" then
-            parts[i] = array_text(v)
-        else
-            local text
-            if t == "string" then
-                text = v
-            elseif t == "vector" then
-                text = "\\x" .. string.transcode(v, "binary", "hex")
-            elseif t == "userdata" then
-                text = time_text(v)
-            else
-                error(`cannot bind a value of type $t in an array`, 0)
-            end
-            local escaped = text:gsub('[\\"]', "\\%0")
-            parts[i] = `"$escaped"`
-        end
-    end
-    return `{$(table.concat(parts, ","))}`
 end
 
 --- Marks a table as a PostgreSQL array for use as a parameter.
@@ -652,47 +516,8 @@ function M.array(list)
     if type(list) ~= "table" then
         error("bad argument #1 to 'array' (table expected)", 2)
     end
-    return setmetatable(list, Array)
-end
 
--- Returns the text of a parameter, a vector for one sent in binary, or nil
--- for NULL.
-local function encode(v)
-    local t = type(v)
-    if t == "string" or t == "vector" then
-        return v
-    elseif t == "number" then
-        return math.type(v) == "float" and float_text(v) or tostring(v)
-    elseif t == "boolean" then
-        return v and "t" or "f"
-    elseif t == "nil" or v == NULL then
-        return nil
-    elseif t == "table" then
-        if getmetatable(v) == Array then
-            return array_text(v)
-        end
-        return tojson(v)
-    elseif t == "userdata" then
-        local ok, text = catch time_text(v)
-        if ok then
-            return text
-        end
-    end
-    error(`cannot bind a value of type $t as a parameter`, 0)
-end
-
-local function encode_all(n, ...)
-    if n == 0 then
-        return nil, false
-    end
-    local params = { ... }
-    local binary = false
-    for i = 1, n do
-        local p = encode(params[i])
-        params[i] = p
-        binary = binary or type(p) == "vector"
-    end
-    return params, binary
+    return setmetatable(list, types.Array)
 end
 
 -- Connections -----------------------------------------------------------
@@ -705,6 +530,7 @@ local Guard = {
         local conn = g.conn
         conn.busy = false
         conn.listening = false
+
         if conn.inflight or conn.partial then
             drop(conn)
         end
@@ -718,13 +544,16 @@ local function enter(conn)
     if conn.sock == nil then
         fail("08003", "the connection is closed")
     end
+
     if conn.busy then
         fail("55006", "the connection is busy with the query of another coroutine")
     end
+
     if conn.untimed then
         conn.untimed = false
         conn.sock:settimeout(conn.timeout)
     end
+
     conn.busy = true
     conn.inflight = true
     return conn.guard
@@ -734,8 +563,10 @@ end
 -- the first error. COPY data goes into `chunks` when the caller gives it.
 local function settle(conn, chunks)
     local tag, err
+
     while true do
         local kind, body = next_message(conn)
+
         if kind == READY then
             conn.status = vector.get(body, 0)
             break
@@ -752,6 +583,7 @@ local function settle(conn, chunks)
             flush(conn)
         end
     end
+
     conn.inflight = false
     return tag, err
 end
@@ -761,9 +593,11 @@ local function simple(conn, sql, chunks)
     put_text_message(conn.out, QUERY, sql)
     flush(conn)
     local tag, err = settle(conn, chunks)
+
     if err then
         error(err, 0)
     end
+
     return tag
 end
 
@@ -779,6 +613,7 @@ local Result = {
     end,
     __query = function(rows)
         local i = 0
+
         return function()
             i = i + 1
             return rows[i]
@@ -800,17 +635,21 @@ local function attempt(conn, sql, collect, params, n, binary)
     local w = conn.out
     local st = conn.statements[sql]
     local fresh = st == nil
+
     if fresh then
         local name = ""
         local limit = conn.cache_limit
+
         if limit > 0 then
             local order = conn.order
+
             while conn.cached >= limit do
                 -- Close the statement that was prepared first.
                 local head = order.head
                 local old = order[head]
                 order[head] = nil
                 order.head = head + 1
+
                 if conn.statements[old.sql] == old then
                     conn.statements[old.sql] = nil
                     conn.cached = conn.cached - 1
@@ -820,9 +659,11 @@ local function attempt(conn, sql, collect, params, n, binary)
                     finish(w)
                 end
             end
+
             conn.serial = conn.serial + 1
             name = `lus_$(conn.serial)`
         end
+
         st = { name = name, sql = sql, names = nil, decoders = nil }
         begin(w, PARSE)
         put_cstring(w, name)
@@ -830,30 +671,38 @@ local function attempt(conn, sql, collect, params, n, binary)
         put_i16(w, 0)
         finish(w)
     end
+
     begin(w, BIND)
     put_byte(w, 0)
     put_cstring(w, st.name)
+
     if binary then
         put_i16(w, n)
+
         for i = 1, n do
             put_i16(w, type(params[i]) == "vector" and 1 or 0)
         end
     else
         put_i16(w, 0)
     end
+
     put_i16(w, n)
+
     for i = 1, n do
         local p = params[i]
+
         if p == nil then
             put_i32(w, -1)
         else
             if type(p) == "string" then
                 p = vector.fromstring(p)
             end
+
             put_i32(w, #p)
             put_vector(w, p)
         end
     end
+
     put_i16(w, 0)
     finish(w)
     local names, decoders from st
@@ -863,8 +712,10 @@ local function attempt(conn, sql, collect, params, n, binary)
     local rows = collect and {} or nil
     local count = 0
     local tag, err
+
     while true do
         local kind, body = next_message(conn)
+
         if kind == DATA_ROW then
             if rows and names then
                 count = count + 1
@@ -897,16 +748,21 @@ local function attempt(conn, sql, collect, params, n, binary)
             flush(conn)
         end
     end
+
     conn.inflight = false
+
     if err then
         -- A statement that the server no longer holds, or whose result
         -- type changed, is prepared again by the next attempt.
         local stale = not fresh and (err.code == "26000" or err.code == "0A000")
+
         if stale then
             forget(conn, sql, st)
         end
+
         return nil, err, stale and conn.status == IDLE
     end
+
     if rows then
         rows.columns = names or EMPTY_NAMES
         rows.command = tag
@@ -914,6 +770,7 @@ local function attempt(conn, sql, collect, params, n, binary)
         setmetatable(rows, Result)
         return rows
     end
+
     return tag
 end
 
@@ -921,14 +778,18 @@ local function extended(conn, sql, collect, n, ...)
     if type(sql) ~= "string" then
         error("bad argument #1 (the SQL text expected)", 3)
     end
+
     local params, binary = encode_all(n, ...)
     local result, err, again = attempt(conn, sql, collect, params, n, binary)
+
     if again then
         result, err = attempt(conn, sql, collect, params, n, binary)
     end
+
     if err then
         error(err, 0)
     end
+
     return result
 end
 
@@ -944,6 +805,7 @@ function Connection:exec(sql)
     if type(sql) ~= "string" then
         error("bad argument #1 to 'exec' (the SQL text expected)", 2)
     end
+
     simple(self, sql)
 end
 
@@ -1028,19 +890,27 @@ function Connection:transaction(fn)
     local state <close> = setmetatable({ conn = self, done = false }, Transaction)
     local results = table.pack(catch fn(self))
     self.depth = depth
+
     if results[1] then
         state.done = true
         local tag = simple(self, depth == 0 and "COMMIT" or `RELEASE SAVEPOINT $point`)
+
         if tag == "ROLLBACK" then
             fail("25P02", "the transaction was rolled back because a statement in it failed")
         end
     else
         if self.sock and not self.busy then
-            catch simple(self, depth == 0 and "ROLLBACK" or `ROLLBACK TO SAVEPOINT $point; RELEASE SAVEPOINT $point`)
+            catch simple(
+                self,
+                depth == 0 and "ROLLBACK"
+                    or `ROLLBACK TO SAVEPOINT $point; RELEASE SAVEPOINT $point`
+            )
         end
+
         state.done = true
         error(results[2], 0)
     end
+
     return table.unpack(results, 2, results.n)
 end
 
@@ -1048,6 +918,7 @@ local function quote_identifier(name)
     if type(name) ~= "string" or name == "" or name:find("\0", 1, true) then
         error("a channel name must be a string that is not empty", 3)
     end
+
     local doubled = name:gsub('"', '""')
     return `"$doubled"`
 end
@@ -1055,22 +926,29 @@ end
 -- Returns the next notification, waiting for it when none is queued.
 local function next_notification(conn)
     local queue = conn.notifications
+
     if #queue == 0 then
         if conn.sock == nil then
             fail("08003", "the connection is closed")
         end
+
         if conn.busy then
             fail("55006", "the connection is busy with the query of another coroutine")
         end
+
         local guard <close> = conn.guard
         conn.busy = true
+
         if conn.timeout then
             conn.untimed = true
             conn.sock:settimeout(nil)
         end
+
         conn.listening = true
+
         while #queue == 0 do
             local kind, body = next_message(conn)
+
             if kind == ERROR then
                 -- The server ends an idle connection with a fatal error.
                 drop(conn)
@@ -1078,6 +956,7 @@ local function next_notification(conn)
             end
         end
     end
+
     local item = table.remove(queue, 1)
     return item[1], item[2], item[3]
 end
@@ -1085,6 +964,7 @@ end
 local Listener = {
     __close = function(l)
         local conn = l.conn
+
         if l.owned then
             conn:close()
         elseif conn.sock and not conn.busy then
@@ -1096,16 +976,23 @@ local Listener = {
 local function listen(conn, owned, ...)
     local commands, undo = {}, {}
     local channels = table.pack(...)
+
     for i = 1, channels.n do
         local id = quote_identifier(channels[i])
         commands[i] = `LISTEN $id`
         undo[i] = `UNLISTEN $id`
     end
+
     if #commands == 0 then
         error("bad argument #1 to 'listen' (a channel name expected)", 3)
     end
+
     simple(conn, table.concat(commands, "; "))
-    local closer = setmetatable({ conn = conn, owned = owned, unlisten = table.concat(undo, "; ") }, Listener)
+    local closer = setmetatable(
+        { conn = conn, owned = owned, unlisten = table.concat(undo, "; ") },
+        Listener
+    )
+
     return function()
         return next_notification(conn)
     end, nil, nil, closer
@@ -1148,40 +1035,53 @@ end
 
 local function copy_field(v)
     local t = type(v)
+
     if v == nil or v == NULL then
         return "\\N"
     elseif t == "string" then
-        return (v:gsub("[\\\t\n\r]", { ["\\"] = "\\\\", ["\t"] = "\\t", ["\n"] = "\\n", ["\r"] = "\\r" }))
+        return (v:gsub("[\\\t\n\r]", {
+            ["\\"] = "\\\\",
+            ["\t"] = "\\t",
+            ["\n"] = "\\n",
+            ["\r"] = "\\r",
+        }))
     elseif t == "vector" then
-        return "\\\\x" .. string.transcode(v, "binary", "hex")
+        return `\\\\x$(string.transcode(v, "binary", "hex"))`
     end
+
     local text = encode(v)
     return (text:gsub("\\", "\\\\"))
 end
 
 local function copy_line(row)
     local fields = {}
+
     for i = 1, row.n or #row do
         fields[i] = copy_field(row[i])
     end
-    return table.concat(fields, "\t") .. "\n"
+
+    return `$(table.concat(fields, "\t"))\n`
 end
 
 local function put_copy(conn, chunk)
     local t = type(chunk)
+
     if t == "table" then
         chunk = copy_line(chunk)
         t = "string"
     end
+
     if t == "string" then
         chunk = vector.fromstring(chunk)
     elseif t ~= "vector" then
         error(`a COPY source gave a value of type $t`, 0)
     end
+
     local w = conn.out
     begin(w, COPY_DATA)
     put_vector(w, chunk)
     finish(w)
+
     if w.n >= 65536 then
         flush(conn)
     end
@@ -1189,6 +1089,7 @@ end
 
 local function feed(conn, source)
     local t = type(source)
+
     if t == "function" then
         for chunk in source do
             put_copy(conn, chunk)
@@ -1200,6 +1101,7 @@ local function feed(conn, source)
     else
         put_copy(conn, source)
     end
+
     flush(conn)
 end
 
@@ -1221,15 +1123,19 @@ end
 --- @return integer The number of rows.
 function Connection:copy_from(sql, source)
     local kind = type(source)
+
     if kind ~= "string" and kind ~= "vector" and kind ~= "table" and kind ~= "function" then
         error("bad argument #2 to 'copy_from' (string, vector, table, or function expected)", 2)
     end
+
     local guard <close> = enter(self)
     put_text_message(self.out, QUERY, sql)
     flush(self)
     local err
+
     while true do
         local message, body = next_message(self)
+
         if message == COPY_IN then
             break
         elseif message == ERROR then
@@ -1240,25 +1146,32 @@ function Connection:copy_from(sql, source)
             error(err or client_error("0A000", "the statement is not COPY ... FROM STDIN"), 0)
         end
     end
+
     local ok, cause = catch feed(self, source)
+
     if self.sock == nil then
         error(cause, 0)
     end
+
     if ok then
         put_vector(self.out, COPY_DONE_MESSAGE)
     else
         self.out.n = 0
         put_text_message(self.out, COPY_FAIL, tostring(cause))
     end
+
     flush(self)
     local tag
     tag, err = settle(self)
+
     if not ok then
         error(cause, 0)
     end
+
     if err then
         error(err, 0)
     end
+
     return affected(tag)
 end
 
@@ -1296,6 +1209,7 @@ function Connection:close()
         if not self.busy then
             catch sock:send(TERMINATE)
         end
+
         drop(self)
     end
 end
@@ -1306,9 +1220,11 @@ Connection.__close = Connection.close
 
 local function xor(a, b)
     local out = vector.create(#a)
+
     for i = 0, #a - 1 do
         vector.set(out, i, vector.get(a, i) ~ vector.get(b, i))
     end
+
     return out
 end
 
@@ -1328,6 +1244,7 @@ local function need_password(cfg)
     if cfg.password == nil then
         fail("28P01", "the server asks for a password and the options have none")
     end
+
     return cfg.password
 end
 
@@ -1335,10 +1252,15 @@ end
 -- exchange between its messages.
 local function authenticate(conn, cfg, body, scram)
     local method = vector.unpack(body, 0, ">i4")
+
     if method == 3 then
-        password_message(conn, vector.fromstring(need_password(cfg) .. "\0"))
+        password_message(conn, vector.fromstring(`$(need_password(cfg))\0`))
     elseif method == 5 then
-        local inner = string.transcode(crypto.hash("md5", need_password(cfg) .. cfg.user), "binary", "hex")
+        local inner = string.transcode(
+            crypto.hash("md5", need_password(cfg) .. cfg.user),
+            "binary",
+            "hex"
+        )
         local salted = vector.create(36)
         vector.copy(salted, 0, vector.fromstring(inner))
         vector.copy(salted, 32, body, 4, 4)
@@ -1346,9 +1268,11 @@ local function authenticate(conn, cfg, body, scram)
         password_message(conn, vector.fromstring(`md5$digest\0`))
     elseif method == 10 then
         local offered = vector.tostring(body, 4, #body, "lossy")
+
         if not ("\0" .. offered):find("\0SCRAM-SHA-256\0", 1, true) then
             fail("08001", "the server offers no SASL mechanism that the client supports")
         end
+
         need_password(cfg)
         scram.nonce = base64(crypto.random(18))
         scram.first = `n=,r=$(scram.nonce)`
@@ -1365,10 +1289,22 @@ local function authenticate(conn, cfg, body, scram)
         local nonce = reply:match("r=([^,]*)")
         local salt = reply:match("s=([^,]*)")
         local rounds = math.tointeger(reply:match("i=(%d+)"))
-        if scram.nonce == nil or nonce == nil or salt == nil or rounds == nil or nonce:sub(1, #scram.nonce) ~= scram.nonce then
+
+        if scram.nonce == nil
+            or nonce == nil
+            or salt == nil
+            or rounds == nil
+            or nonce:sub(1, #scram.nonce) ~= scram.nonce then
             fail("08P01", "the server sent an invalid SCRAM message")
         end
-        local salted = crypto.pbkdf2("sha256", cfg.password, string.transcode(salt, "base64", "binary"), rounds, 32)
+
+        local salted = crypto.pbkdf2(
+            "sha256",
+            cfg.password,
+            string.transcode(salt, "base64", "binary"),
+            rounds,
+            32
+        )
         local client_key = crypto.hmac("sha256", salted, "Client Key")
         local bare = `c=biws,r=$nonce`
         local auth = `$(scram.first),$reply,$bare`
@@ -1377,16 +1313,23 @@ local function authenticate(conn, cfg, body, scram)
         password_message(conn, vector.fromstring(`$bare,p=$(base64(xor(client_key, signature)))`))
     elseif method == 12 then
         local proof = vector.tostring(body, 4, #body):match("v=([^,]*)")
-        if scram.expected == nil or proof == nil or not crypto.equal(string.transcode(proof, "base64", "binary"), scram.expected) then
+
+        if scram.expected == nil
+            or proof == nil
+            or not crypto.equal(string.transcode(proof, "base64", "binary"), scram.expected) then
             fail("28P01", "the server failed to prove that it knows the password")
         end
+
         scram.verified = true
     elseif method == 0 then
         if scram.nonce and not scram.verified then
             fail("28P01", "the server ended the SCRAM exchange without its proof")
         end
     else
-        fail("08001", `the server asks for the authentication method $method, which the client lacks`)
+        fail(
+            "08001",
+            `the server asks for the authentication method $method, which the client lacks`
+        )
     end
 end
 
@@ -1403,11 +1346,13 @@ local Opening = {
 
 local function tls_options(cfg)
     local options = { servername = cfg.host, verify = cfg.sslmode == "verify-full" }
+
     if cfg.tls then
         for k, v in pairs(cfg.tls) do
             options[k] = v
         end
     end
+
     return options
 end
 
@@ -1415,13 +1360,17 @@ end
 -- a message, or the error object of a failed socket operation.
 local function refuse(cfg, cause)
     local message = tostring(cause)
+
     if message:sub(1, 18) ~= "cannot connect to " then
         message = `cannot connect to $(cfg.host):$(cfg.port): $message`
     end
+
     local err = client_error("08001", message)
-    if type(cause) == "table" and cause.code == "timeout" then
+
+    if cause?.code == "timeout" then
         err.timeout = true
     end
+
     error(err, 0)
 end
 
@@ -1433,38 +1382,55 @@ local function open_socket(cfg)
         options.alpn = { "postgresql" }
         options.timeout = cfg.timeout
         local sock, err = network.tls.connect(cfg.host, cfg.port, options)
+
         if sock == nil then
             refuse(cfg, err)
         end
+
         if sock:tlsinfo().alpn ~= "postgresql" then
             sock:close()
             refuse(cfg, "the server did not choose the protocol postgresql in the TLS handshake")
         end
+
         return sock, true
     end
-    local sock, err = network.tcp.connect(cfg.host, cfg.port, cfg.timeout and { timeout = cfg.timeout })
+
+    local sock, err = network.tcp.connect(
+        cfg.host,
+        cfg.port,
+        cfg.timeout and { timeout = cfg.timeout }
+    )
+
     if sock == nil then
         refuse(cfg, err)
     end
+
     local pending <close> = setmetatable({ sock = sock }, Opening)
     local secure = false
+
     if cfg.sslmode ~= "disable" then
         local reply
         local sent, failure = sock:send(SSL_REQUEST)
+
         if sent then
             reply, failure = sock:receive(1)
         end
+
         if reply == nil then
             refuse(cfg, failure)
         end
+
         local answer = #reply == 1 and vector.get(reply, 0)
+
         if answer == 83 then
             -- A failed handshake closes the socket.
             local started
             started, failure = sock:starttls(tls_options(cfg))
+
             if started == nil then
                 refuse(cfg, failure)
             end
+
             secure = true
         elseif answer ~= 78 then
             refuse(cfg, "the server gave an invalid answer to the TLS request")
@@ -1472,6 +1438,7 @@ local function open_socket(cfg)
             refuse(cfg, `the server does not offer TLS, which sslmode $(cfg.sslmode) requires`)
         end
     end
+
     pending.sock = nil
     return sock, secure
 end
@@ -1480,23 +1447,29 @@ local function start_session(conn, cfg)
     local guard <close> = enter(conn)
     local settings = { "user", cfg.user, "database", cfg.database, "client_encoding", "UTF8" }
     local names = {}
+
     for name in pairs(cfg.parameters) do
         names[#names + 1] = name
     end
+
     table.sort(names)
+
     for i = 1, #names do
         settings[#settings + 1] = names[i]
         settings[#settings + 1] = tostring(cfg.parameters[names[i]])
     end
-    local text = vector.fromstring(table.concat(settings, "\0") .. "\0\0")
+
+    local text = vector.fromstring(`$(table.concat(settings, "\0"))\0\0`)
     local startup = vector.create(8 + #text)
     vector.pack(startup, 0, ">i4i4", 8 + #text, 196608)
     vector.copy(startup, 8, text)
     send(conn, startup)
 
     local scram = {}
+
     while true do
         local kind, body = next_message(conn)
+
         if kind == AUTHENTICATION then
             authenticate(conn, cfg, body, scram)
         elseif kind == BACKEND_KEY then
@@ -1507,21 +1480,28 @@ local function start_session(conn, cfg)
         elseif kind == ERROR then
             error(server_error(body), 0)
         else
-            fail("08P01", `the server sent the unexpected message '$(string.char(kind))' during startup`)
+            fail(
+                "08P01",
+                `the server sent the unexpected message '$(string.char(kind))' during startup`
+            )
         end
     end
+
     conn.inflight = false
     conn.limit = MAX_MESSAGE
 end
 
 local function open(cfg)
     local ok, sock, secure = catch open_socket(cfg)
+
     if not ok then
         if getmetatable(sock) == PostgresError then
             error(sock, 0)
         end
-        fail("08001", `cannot connect to $(cfg.host):$(cfg.port): $(tostring(sock))`)
+
+        fail("08001", `cannot connect to $(cfg.host):$(cfg.port): $sock`)
     end
+
     local conn = setmetatable({
         sock = sock,
         out = { buf = vector.create(1024), n = 0, start = 0 },
@@ -1547,13 +1527,17 @@ local function open(cfg)
     }, Connection)
     conn.guard = setmetatable({ conn = conn }, Guard)
     local started, err = catch start_session(conn, cfg)
+
     if not started then
         drop(conn)
+
         if getmetatable(err) == PostgresError then
             error(err, 0)
         end
-        fail("08001", `cannot start a session on $(cfg.host):$(cfg.port): $(tostring(err))`)
+
+        fail("08001", `cannot start a session on $(cfg.host):$(cfg.port): $err`)
     end
+
     return conn
 end
 
@@ -1576,10 +1560,12 @@ local Lease = {
         if job.released then
             return
         end
+
         job.released = true
         local pool, conn, co from job
         pool.active[co] = nil
         pool.held[co] = nil
+
         if conn and conn.sock and conn.status == IDLE and not pool.closed then
             conn.depth = 0
             pool.idle[#pool.idle + 1] = conn
@@ -1587,8 +1573,10 @@ local Lease = {
             if conn then
                 conn:close()
             end
+
             pool.count = pool.count - 1
         end
+
         wake(pool)
     end,
 }
@@ -1597,6 +1585,7 @@ local Lease = {
 local Waiter = {
     __close = function(w)
         local job = w.job
+
         if job.result == nil then
             coroutine.close(job.co)
             Lease.__close(job)
@@ -1606,13 +1595,16 @@ local Waiter = {
 
 local function work(job, method, ...)
     local conn = job.conn
+
     if not conn then
         conn = open(job.pool.config)
         job.conn = conn
     end
+
     if method == "transaction" then
         job.pool.held[coroutine.running()] = conn
     end
+
     return conn[method](conn, ...)
 end
 
@@ -1635,28 +1627,36 @@ local function acquire(pool)
         if pool.closed then
             fail("08003", "the pool is closed")
         end
+
         local idle = pool.idle
         local n = #idle
+
         if n > 0 then
             local conn = idle[n]
             idle[n] = nil
+
             if conn.sock then
                 return conn
             end
+
             pool.count = pool.count - 1
         elseif pool.count < pool.max then
             pool.count = pool.count + 1
             return false
         else
             local gate = pool.gate
+
             if gate == nil then
                 local holder = next(pool.active)
+
                 if holder == nil then
                     error("the pool counts connections that no call holds")
                 end
+
                 gate = coroutine.detach(coroutine.create(park), holder)
                 pool.gate = gate
             end
+
             coroutine.resume(gate)
         end
     end
@@ -1666,21 +1666,30 @@ local function dispatch(pool, method, ...)
     if held = pool.held[coroutine.running()] then
         return held[method](held, ...)
     end
-    local job = setmetatable({ pool = pool, conn = acquire(pool), co = false, result = nil, released = false }, Lease)
+
+    local job = setmetatable(
+        { pool = pool, conn = acquire(pool), co = false, result = nil, released = false },
+        Lease
+    )
     local co = coroutine.detach(coroutine.create(run_job), job, method, ...)
     job.co = co
     pool.active[co] = true
+
     do
         local waiter <close> = setmetatable({ job = job }, Waiter)
         coroutine.resume(co)
     end
+
     local result = job.result
+
     if result == nil then
         fail("08003", "the query was cancelled")
     end
+
     if result[1] then
         return table.unpack(result, 2, result.n)
     end
+
     error(result[2], 0)
 end
 
@@ -1756,6 +1765,7 @@ function Pool:listen(...)
     if self.closed then
         fail("08003", "the pool is closed")
     end
+
     local conn = open(self.config)
     local pending <close> = setmetatable({ sock = conn.sock }, Opening)
     local iterator, _, _, closer = listen(conn, true, ...)
@@ -1771,155 +1781,17 @@ end
 function Pool:close()
     self.closed = true
     local idle = self.idle
+
     for i = #idle, 1, -1 do
         idle[i]:close()
         idle[i] = nil
         self.count = self.count - 1
     end
+
     wake(self)
 end
 
 Pool.__close = Pool.close
-
--- Options ---------------------------------------------------------------
-
-local function unescape(text)
-    return (text:gsub("%%(%x%x)", function(hex)
-        return string.char(tonumber(hex, 16))
-    end))
-end
-
-local OPTIONS = {
-    host = "string",
-    port = "number",
-    user = "string",
-    password = "string",
-    database = "string",
-    sslmode = "string",
-    sslnegotiation = "string",
-    tls = "table",
-    timeout = "number",
-    application_name = "string",
-    parameters = "table",
-    pool = "number",
-    statement_cache = "number",
-}
-
-local SSLMODES = { disable = true, prefer = true, require = true, ["verify-full"] = true }
-
-local function apply(cfg, options, level)
-    for name, value in pairs(options) do
-        local kind = OPTIONS[name]
-        if kind == nil then
-            error(`unknown option '$(tostring(name))'`, level)
-        end
-        if type(value) ~= kind then
-            error(`option '$name' must be a $kind`, level)
-        end
-        if name == "parameters" then
-            for k, v in pairs(value) do
-                cfg.parameters[k] = v
-            end
-        elseif name == "application_name" then
-            cfg.parameters.application_name = value
-        else
-            cfg[name] = value
-        end
-    end
-end
-
-local function apply_url(cfg, url, level)
-    local rest = url:match("^postgres://(.*)$") or url:match("^postgresql://(.*)$")
-    if rest == nil then
-        error("a connection URL must start with postgres:// or postgresql://", level)
-    end
-    local main, params = rest:match("^([^?]*)%??(.*)$")
-    local authority, path = main:match("^([^/]*)/?(.*)$")
-    local userinfo, address = authority:match("^(.*)@(.*)$")
-    if userinfo then
-        local user, password = userinfo:match("^([^:]*):?(.*)$")
-        if user ~= "" then
-            cfg.user = unescape(user)
-        end
-        if password ~= "" then
-            cfg.password = unescape(password)
-        end
-    else
-        address = authority
-    end
-    local host, port = address:match("^%[(.*)%]:?(%d*)$")
-    if host == nil then
-        host, port = address:match("^([^:]*):?(%d*)$")
-    end
-    if host == nil then
-        error(`invalid host in the connection URL '$address'`, level)
-    end
-    if host ~= "" then
-        cfg.host = unescape(host)
-    end
-    if port ~= "" then
-        cfg.port = math.tointeger(port)
-    end
-    if path ~= "" then
-        cfg.database = unescape(path)
-    end
-    for pair in params:gmatch("[^&]+") do
-        local name, value = pair:match("^([^=]*)=?(.*)$")
-        name, value = unescape(name), unescape(value)
-        if name == "sslmode" or name == "sslnegotiation" then
-            cfg[name] = value
-        elseif name == "connect_timeout" then
-            cfg.timeout = tonumber(value)
-        else
-            cfg.parameters[name] = value
-        end
-    end
-end
-
-local function configure(target, options, level)
-    local cfg = {
-        host = "localhost",
-        port = 5432,
-        user = "postgres",
-        sslmode = "prefer",
-        sslnegotiation = "postgres",
-        statement_cache = 100,
-        parameters = {},
-    }
-    if type(target) == "string" then
-        apply_url(cfg, target, level)
-    elseif type(target) == "table" then
-        apply(cfg, target, level)
-    else
-        error("bad argument #1 (a connection URL or a table of options expected)", level)
-    end
-    if options ~= nil then
-        if type(options) ~= "table" then
-            error("bad argument #2 (a table of options expected)", level)
-        end
-        apply(cfg, options, level)
-    end
-    cfg.database = cfg.database or cfg.user
-    if not SSLMODES[cfg.sslmode] then
-        error(`unknown sslmode '$(cfg.sslmode)'`, level)
-    end
-    if cfg.sslnegotiation ~= "postgres" and cfg.sslnegotiation ~= "direct" then
-        error(`unknown sslnegotiation '$(cfg.sslnegotiation)'`, level)
-    end
-    if math.type(cfg.port) ~= "integer" or cfg.port < 1 or cfg.port > 65535 then
-        error("option 'port' must be an integer from 1 to 65535", level)
-    end
-    if cfg.pool ~= nil and (math.type(cfg.pool) ~= "integer" or cfg.pool < 1) then
-        error("option 'pool' must be a positive integer", level)
-    end
-    if math.type(cfg.statement_cache) ~= "integer" or cfg.statement_cache < 0 then
-        error("option 'statement_cache' must be an integer of 0 or more", level)
-    end
-    if cfg.timeout ~= nil and cfg.timeout <= 0 then
-        cfg.timeout = nil
-    end
-    return cfg
-end
 
 --- Reads a connection URL and options into the table of settings that
 --- `postgres.connect` uses.
@@ -1933,7 +1805,7 @@ end
 --- @param options table? Options that override those of `target`.
 --- @return table The settings.
 function M.options(target, options)
-    return configure(target, options, 3)
+    return configuration.configure(target, options, 3)
 end
 
 --- Connects to a PostgreSQL server and returns a connection or a pool.
@@ -1981,7 +1853,8 @@ end
 --- @param options table? Options that override those of `target`.
 --- @return table A connection, or a pool when `pool` is set.
 function M.connect(target, options)
-    local cfg = configure(target, options, 3)
+    local cfg = configuration.configure(target, options, 3)
+
     if cfg.pool then
         return setmetatable({
             config = cfg,
@@ -1994,6 +1867,7 @@ function M.connect(target, options)
             closed = false,
         }, Pool)
     end
+
     return open(cfg)
 end
 

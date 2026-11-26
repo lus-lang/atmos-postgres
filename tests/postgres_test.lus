@@ -5,7 +5,9 @@ package.path = `$ROOT/?.lus;$PACKAGES/migrate/?.lus;$PACKAGES/atmos-migrate/?.lu
 
 --- The tests load the migrate checkout next to this one under its
 --- atmosphere URL, as a program would.
-package.preload["https://atmosp.here/2.0/migrate.lus"] = function() return require("migrate") end
+package.preload["https://atmosp.here/2.0/migrate.lus"] = function()
+    return require("migrate")
+end
 
 local postgres = require("postgres")
 
@@ -23,59 +25,73 @@ local EMPTY = vector.create(0)
 local function builder()
     local parts, size = {}, 0
     local b = {}
+
     local function add(v)
         parts[#parts + 1] = v
         size = size + #v
         return b
     end
+
     function b.i32(n)
         local v = vector.create(4)
         vector.pack(v, 0, ">i4", n)
         return add(v)
     end
+
     function b.i16(n)
         local v = vector.create(2)
         vector.pack(v, 0, ">i2", n)
         return add(v)
     end
+
     function b.byte(n)
         local v = vector.create(1)
         vector.set(v, 0, n)
         return add(v)
     end
+
     function b.raw(x)
         return add(type(x) == "string" and vector.fromstring(x) or x)
     end
+
     function b.str(s)
-        return b.raw(s .. "\0")
+        return b.raw(`$s\0`)
     end
+
     function b.message(kind)
         local out = vector.create(size + 5)
         vector.set(out, 0, kind:byte())
         vector.pack(out, 1, ">i4", size + 4)
         local at = 5
+
         for i = 1, #parts do
             if #parts[i] > 0 then
                 vector.copy(out, at, parts[i])
                 at = at + #parts[i]
             end
         end
+
         return out
     end
+
     return b
 end
 
 local function read_exact(sock, n)
     local out = vector.create(n)
     local at = 0
+
     while at < n do
         local part = sock:receive(math.min(n - at, 1048576))
+
         if part == nil or #part == 0 then
             error("end of stream", 0)
         end
+
         vector.copy(out, at, part)
         at = at + #part
     end
+
     return out
 end
 
@@ -99,9 +115,11 @@ end
 
 local function xor(a, b)
     local out = vector.create(#a)
+
     for i = 0, #a - 1 do
         vector.set(out, i, vector.get(a, i) ~ vector.get(b, i))
     end
+
     return out
 end
 
@@ -113,20 +131,41 @@ local function send_error(s, e)
     local b = builder()
     b.raw("S").str(e.severity or "ERROR").raw("V").str(e.severity or "ERROR")
     b.raw("C").str(e.code or "XX000").raw("M").str(e.message or "error")
-    if e.detail then b.raw("D").str(e.detail) end
-    if e.hint then b.raw("H").str(e.hint) end
-    if e.position then b.raw("P").str(tostring(e.position)) end
-    if e.constraint then b.raw("n").str(e.constraint) end
-    if e.table then b.raw("t").str(e.table) end
+
+    if e.detail then
+        b.raw("D").str(e.detail)
+    end
+
+    if e.hint then
+        b.raw("H").str(e.hint)
+    end
+
+    if e.position then
+        b.raw("P").str(tostring(e.position))
+    end
+
+    if e.constraint then
+        b.raw("n").str(e.constraint)
+    end
+
+    if e.table then
+        b.raw("t").str(e.table)
+    end
+
     b.byte(0)
     s.sock:send(b.message("E"))
+
     if s.tx == "T" then
         s.tx = "E"
     end
 end
 
 local function auth_failed(s)
-    send_error(s, { severity = "FATAL", code = "28P01", message = `password authentication failed for user "$(s.user)"` })
+    send_error(s, {
+        severity = "FATAL",
+        code = "28P01",
+        message = `password authentication failed for user "$(s.user)"`,
+    })
     error("authentication failed", 0)
 end
 
@@ -141,8 +180,10 @@ local function authenticate(server, s)
     local method = options.auth or "trust"
     local password = options.password or "secret"
     local sock = s.sock
+
     if method == "cleartext" then
         sock:send(builder().i32(3).message("R"))
+
         if cstring(read_password(s), 0) ~= password then
             auth_failed(s)
         end
@@ -152,7 +193,8 @@ local function authenticate(server, s)
         local salted = vector.create(36)
         vector.copy(salted, 0, vector.fromstring(hex(crypto.hash("md5", password .. s.user))))
         vector.copy(salted, 32, salt)
-        if cstring(read_password(s), 0) ~= "md5" .. hex(crypto.hash("md5", salted)) then
+
+        if cstring(read_password(s), 0) ~= `md5$(hex(crypto.hash("md5", salted)))` then
             auth_failed(s)
         end
     elseif method == "scram" then
@@ -180,26 +222,32 @@ local function authenticate(server, s)
         local auth = `$bare,$server_first,$without_proof`
         local signature = crypto.hmac("sha256", stored, auth)
         local client_key = xor(string.transcode(proof, "base64", "binary"), signature)
+
         if not crypto.equal(crypto.hash("sha256", client_key), stored) then
             auth_failed(s)
         end
+
         local server_key = crypto.hmac("sha256", salted, "Server Key")
         local verifier = crypto.hmac("sha256", server_key, auth)
+
         if options.forge_signature then
             verifier = crypto.random(32)
         end
+
         if not options.skip_signature then
-            sock:send(builder().i32(12).raw("v=" .. base64(verifier)).message("R"))
+            sock:send(builder().i32(12).raw(`v=$(base64(verifier))`).message("R"))
         end
     elseif method ~= "trust" then
         sock:send(builder().i32(7).message("R"))
         error("unsupported", 0)
     end
+
     sock:send(builder().i32(0).message("R"))
 end
 
 local function sqlite_error(text)
     local code = "XX000"
+
     if text:find("UNIQUE constraint", 1, true) then
         code = "23505"
     elseif text:find("no such table", 1, true) then
@@ -207,6 +255,7 @@ local function sqlite_error(text)
     elseif text:find("syntax error", 1, true) then
         code = "42601"
     end
+
     return { code = code, message = text:gsub("^[^:]*:%d+: ", "") }
 end
 
@@ -214,41 +263,52 @@ local function to_value(text)
     if type(text) ~= "string" then
         return text
     end
+
     return math.tointeger(text) or (text:find("^%-?%d+%.%d+$") and tonumber(text)) or text
 end
 
 local function to_text(value)
     if type(value) == "vector" then
-        return "\\x" .. hex(value)
+        return `\\x$(hex(value))`
     end
+
     return tostring(value)
 end
 
 -- Returns the column names that a select list spells out, or nil.
 local function select_names(sql)
     local list = sql:lower():match("^%s*select%s+(.-)%s+from%s")
+
     if list == nil or list:find("[*(]") then
         return nil
     end
+
     local names = {}
+
     for item in (list .. ","):gmatch("%s*([^,]-)%s*,") do
         names[#names + 1] = item:match("([%w_]+)$")
     end
+
     return names
 end
 
 local function run_sqlite(server, sql, params)
     local args, n = {}, 0
+
     local positional = sql:gsub("%$(%d+)", function(index)
         n = n + 1
         args[n] = to_value(params[math.tointeger(index)])
         return "?"
     end)
+
     local word = positional:match("^%s*(%a+)"):lower()
+
     if word == "select" or word == "with" or positional:lower():find(" returning ", 1, true) then
         local rows, seen, names = {}, {}, {}
+
         for row in server.db:query(positional, table.unpack(args, 1, n)) do
             rows[#rows + 1] = row
+
             for name in pairs(row) do
                 if not seen[name] then
                     seen[name] = true
@@ -256,31 +316,49 @@ local function run_sqlite(server, sql, params)
                 end
             end
         end
+
         table.sort(names)
         names = select_names(positional) or names
         local columns, out = {}, {}
+
         for i = 1, #names do
             local oid = 25
+
             for j = 1, #rows do
                 local value = rows[j][names[i]]
+
                 if value ~= nil then
-                    oid = math.type(value) == "integer" and 20 or math.type(value) == "float" and 701 or type(value) == "vector" and 17 or 25
+                    oid = math.type(value) == "integer" and 20
+                        or math.type(value) == "float" and 701
+                        or type(value) == "vector" and 17
+                        or 25
                     break
                 end
             end
+
             columns[i] = { names[i], oid }
         end
+
         for j = 1, #rows do
             local texts = {}
+
             for i = 1, #names do
                 local value = rows[j][names[i]]
                 texts[i] = value ~= nil and to_text(value) or nil
             end
+
             out[j] = texts
         end
-        return { columns = columns, rows = out, tag = word == "insert" and `INSERT 0 $(#rows)` or `SELECT $(#rows)` }
+
+        return {
+            columns = columns,
+            rows = out,
+            tag = word == "insert" and `INSERT 0 $(#rows)` or `SELECT $(#rows)`,
+        }
     end
+
     local count = server.db:run(positional, table.unpack(args, 1, n))
+
     if word == "insert" then
         return { tag = `INSERT 0 $count` }
     elseif word == "update" or word == "delete" then
@@ -288,6 +366,7 @@ local function run_sqlite(server, sql, params)
     elseif word == "create" or word == "drop" or word == "alter" then
         return { tag = `$(word:upper()) TABLE` }
     end
+
     return { tag = word:upper() }
 end
 
@@ -302,30 +381,41 @@ end
 local function execute(server, s, sql, params)
     sql = sql:gsub("^%s+", ""):gsub("[%s;]+$", "")
     server.log[#server.log + 1] = sql
-    local canned = server.options.canned and server.options.canned[sql]
+    local canned = server.options.canned?[sql]
+
     if type(canned) == "function" then
         canned = canned(params, s, server)
     end
+
     if canned then
         if canned.error then
             error(canned.error, 0)
         end
+
         return canned
     end
+
     local lower = sql:lower()
     local word = lower:match("^(%a+)") or ""
+
     if s.tx == "E" and word ~= "rollback" and word ~= "commit" then
-        error({ code = "25P02", message = "current transaction is aborted, commands ignored until end of transaction block" }, 0)
+        error({
+            code = "25P02",
+            message = "current transaction is aborted, commands ignored until end of transaction block",
+        }, 0)
     end
+
     if word == "begin" then
         server.db:exec("BEGIN")
         s.tx = "T"
         return { tag = "BEGIN" }
     elseif word == "commit" then
         local failed = s.tx == "E"
+
         if s.tx ~= "I" then
             server.db:exec(failed and "ROLLBACK" or "COMMIT")
         end
+
         s.tx = "I"
         return { tag = failed and "ROLLBACK" or "COMMIT" }
     elseif word == "rollback" then
@@ -336,8 +426,10 @@ local function execute(server, s, sql, params)
             if s.tx ~= "I" then
                 server.db:exec("ROLLBACK")
             end
+
             s.tx = "I"
         end
+
         return { tag = "ROLLBACK" }
     elseif word == "savepoint" or word == "release" then
         server.db:exec(sql)
@@ -355,19 +447,24 @@ local function execute(server, s, sql, params)
         deliver(server, s, params[1], params[2])
         return { columns = { { "pg_notify", 2278 } }, rows = { { "" } }, tag = "SELECT 1" }
     end
+
     local ok, result = catch run_sqlite(server, sql, params)
+
     if not ok then
         error(sqlite_error(tostring(result)), 0)
     end
+
     return result
 end
 
 local function send_columns(s, result)
     local b = builder().i16(#result.columns)
+
     for i = 1, #result.columns do
         local column = result.columns[i]
         b.str(column[1]).i32(0).i16(0).i32(column[2]).i16(-1).i32(-1).i16(0)
     end
+
     s.sock:send(b.message("T"))
 end
 
@@ -375,8 +472,10 @@ local function send_rows(s, result)
     for i = 1, #(result.rows or {}) do
         local row = result.rows[i]
         local b = builder().i16(#result.columns)
+
         for j = 1, #result.columns do
             local value = row[j]
+
             if value == nil then
                 b.i32(-1)
             else
@@ -384,8 +483,10 @@ local function send_rows(s, result)
                 b.i32(#bytes).raw(bytes)
             end
         end
+
         s.sock:send(b.message("D"))
     end
+
     s.sock:send(builder().str(result.tag or "SELECT 0").message("C"))
 end
 
@@ -393,6 +494,7 @@ local function unescape_copy(field)
     if field == "\\N" then
         return nil
     end
+
     return (field:gsub("\\(.)", { t = "\t", n = "\n", r = "\r", ["\\"] = "\\" }))
 end
 
@@ -401,30 +503,37 @@ local function copy_in(server, s, sql)
     run_sqlite(server, `SELECT count(*) AS n FROM $(sql:lower():match("^copy%s+([%w_]+)"))`, {})
     sock:send(builder().byte(0).i16(0).message("G"))
     local parts = {}
+
     while true do
         local kind, body = read_message(sock)
+
         if kind == "d" then
             parts[#parts + 1] = vector.tostring(body)
         elseif kind == "c" then
             break
         elseif kind == "f" then
-            error({ code = "57014", message = "COPY from stdin failed: " .. cstring(body, 0) }, 0)
+            error({ code = "57014", message = `COPY from stdin failed: $(cstring(body, 0))` }, 0)
         end
     end
+
     local data = table.concat(parts)
     server.copied[#server.copied + 1] = data
     local name = sql:lower():match("^copy%s+([%w_]+)")
     local count = 0
+
     for line in data:gmatch("([^\n]*)\n") do
         local fields, n = {}, 0
+
         for field in (line .. "\t"):gmatch("([^\t]*)\t") do
             n = n + 1
             fields[n] = to_value(unescape_copy(field))
         end
+
         local marks = string.rep("?", n, ", ")
         server.db:run(`INSERT INTO $name VALUES ($marks)`, table.unpack(fields, 1, n))
         count = count + 1
     end
+
     sock:send(builder().str(`COPY $count`).message("C"))
 end
 
@@ -433,13 +542,17 @@ local function copy_out(server, s, sql)
     local result = run_sqlite(server, `SELECT * FROM $name`, {})
     local sock = s.sock
     sock:send(builder().byte(0).i16(0).message("H"))
+
     for i = 1, #result.rows do
         local fields = {}
+
         for j = 1, #result.columns do
             fields[j] = result.rows[i][j] or "\\N"
         end
-        sock:send(builder().raw(table.concat(fields, "\t") .. "\n").message("d"))
+
+        sock:send(builder().raw(`$(table.concat(fields, "\t"))\n`).message("d"))
     end
+
     sock:send(builder().message("c"))
     sock:send(builder().str(`COPY $(#result.rows)`).message("C"))
 end
@@ -449,43 +562,53 @@ local function simple_query(server, s, text)
         if sql:find("%S") then
             local lower = sql:lower()
             local ok, result
+
             if lower:find("^%s*copy%s.*from%s+stdin") then
                 ok, result = catch copy_in(server, s, sql:gsub("^%s+", ""))
             elseif lower:find("^%s*copy%s.*to%s+stdout") then
                 ok, result = catch copy_out(server, s, sql:gsub("^%s+", ""))
             else
                 ok, result = catch execute(server, s, sql, {})
+
                 if ok then
                     if result.drop then
                         error("drop", 0)
                     end
+
                     if result.columns then
                         send_columns(s, result)
                     end
+
                     send_rows(s, result)
                 end
             end
+
             if not ok then
                 if result == "drop" then
                     error(result, 0)
                 end
+
                 send_error(s, type(result) == "table" and result or sqlite_error(tostring(result)))
                 break
             end
         end
     end
+
     ready(s)
 end
 
 local function extended_message(server, s, kind, body)
     local sock = s.sock
+
     if kind == "P" then
         local name, at = cstring(body, 0)
         local sql = cstring(body, at)
         server.parses = server.parses + 1
+
         if sql:find("^syntax") then
             error({ code = "42601", message = `syntax error at or near "syntax"`, position = 1 }, 0)
         end
+
         s.statements[name] = sql
         sock:send(builder().message("1"))
     elseif kind == "B" then
@@ -493,41 +616,53 @@ local function extended_message(server, s, kind, body)
         local name
         name, at = cstring(body, at)
         local sql = s.statements[name]
+
         if sql == nil then
             error({ code = "26000", message = `prepared statement "$name" does not exist` }, 0)
         end
+
         local formats = {}
         local nformats = vector.unpack(body, at, ">I2")
         at = at + 2
+
         for i = 1, nformats do
             formats[i] = vector.unpack(body, at, ">I2")
             at = at + 2
         end
+
         local nparams = vector.unpack(body, at, ">I2")
         at = at + 2
         local params = {}
+
         for i = 1, nparams do
             local len = vector.unpack(body, at, ">i4")
             at = at + 4
+
             if len >= 0 then
                 if formats[i] == 1 then
                     local bytes = vector.create(len)
+
                     if len > 0 then
                         vector.copy(bytes, 0, body, at, len)
                     end
+
                     params[i] = bytes
                 else
                     params[i] = vector.tostring(body, at, at + len)
                 end
+
                 at = at + len
             end
         end
+
         params.n = nparams
         server.binds[#server.binds + 1] = { name = name, sql = sql, params = params }
         s.portal = execute(server, s, sql, params)
+
         if s.portal.drop then
             error("drop", 0)
         end
+
         sock:send(builder().message("2"))
     elseif kind == "D" then
         if s.portal.columns then
@@ -548,29 +683,37 @@ end
 local function serve(server, s)
     local sock = s.sock
     local settings = {}
+
     if direct = server.options.direct then
         -- Direct negotiation starts with the TLS handshake.
         if not sock:starttls(direct) then
             return
         end
+
         s.alpn = sock:tlsinfo().alpn
     end
+
     while true do
         local len = vector.unpack(read_exact(sock, 4), 0, ">i4")
         local body = read_exact(sock, len - 4)
         local code = vector.unpack(body, 0, ">i4")
+
         if code == 80877103 then
             server.tls_requests = server.tls_requests + 1
             local tls = server.options.tls or "N"
+
             if type(tls) == "table" then
                 -- The session continues over TLS with the startup message.
                 sock:send("S")
+
                 if not sock:starttls(tls) then
                     return
                 end
+
                 s.secure = true
             else
                 sock:send(tls)
+
                 if tls == "S" then
                     -- The client starts a TLS handshake, which this server
                     -- answers by closing the connection.
@@ -581,23 +724,28 @@ local function serve(server, s)
         else
             assert(code == 196608, "unexpected protocol version")
             local at = 4
+
             while vector.get(body, at) ~= 0 do
                 local name, value
                 name, at = cstring(body, at)
                 value, at = cstring(body, at)
                 settings[name] = value
             end
+
             break
         end
     end
+
     s.user = settings.user
     server.startups[#server.startups + 1] = settings
     authenticate(server, s)
     sock:send(builder().str("server_version").str("16.0").message("S"))
     sock:send(builder().i32(s.id).i32(4321).message("K"))
     ready(s)
+
     while true do
         local kind, body = read_message(sock)
+
         if kind == "X" then
             server.terminated = server.terminated + 1
             return
@@ -608,10 +756,12 @@ local function serve(server, s)
             ready(s)
         elseif not s.skip then
             local ok, err = catch extended_message(server, s, kind, body)
+
             if not ok then
                 if type(err) ~= "table" then
                     error(err, 0)
                 end
+
                 send_error(s, err)
                 s.skip = true
             end
@@ -621,9 +771,11 @@ end
 
 local function session(server, s)
     catch serve(server, s)
+
     for _, listeners in pairs(server.listeners) do
         listeners[s] = nil
     end
+
     s.sock:close()
     server.live = server.live - 1
 end
@@ -632,10 +784,12 @@ local Server = {
     __close = function(server)
         coroutine.close(server.thread)
         server.listener:close()
+
         for i = 1, #server.sessions do
             coroutine.close(server.sessions[i].thread)
             server.sessions[i].sock:close()
         end
+
         server.db:close()
     end,
 }
@@ -664,29 +818,39 @@ local function start(options)
         holding = 0,
         released = false,
     }, Server)
+
     server.thread = coroutine.detach(coroutine.create(function()
         while true do
             local sock = listener:accept()
-            local s = { sock = sock, id = #server.sessions + 1, tx = "I", statements = {}, skip = false }
+            local s = {
+                sock = sock,
+                id = #server.sessions + 1,
+                tx = "I",
+                statements = {},
+                skip = false,
+            }
             server.sessions[s.id] = s
             server.live = server.live + 1
             s.thread = coroutine.detach(coroutine.create(session), server, s)
         end
     end))
+
     return server
 end
 
 -- A statement that holds its session until the test releases the server.
 local function hold(_params, _s, server)
     server.holding = server.holding + 1
+
     while not server.released do
         coroutine.yield()
     end
+
     server.holding = server.holding - 1
     return { columns = { { "held", 16 } }, rows = { { "t" } }, tag = "SELECT 1" }
 end
 
--- Runs the other coroutines until `done` returns true.
+-- Starts a detached coroutine that runs `fn` with the arguments.
 local function spawn(fn, ...)
     return coroutine.detach(coroutine.create(fn), ...)
 end
@@ -706,8 +870,10 @@ local function pump(done)
         if done() then
             return
         end
+
         turn()
     end
+
     error("the condition never became true")
 end
 
@@ -721,7 +887,9 @@ end
 -- Options ---------------------------------------------------------------
 
 local function options_reads_a_url_test()
-    local o = postgres.options("postgres://ada:s%40cret@db.example.com:6543/app%20db?sslmode=require&application_name=report&search_path=public&connect_timeout=5")
+    local o = postgres.options(
+        "postgres://ada:s%40cret@db.example.com:6543/app%20db?sslmode=require&application_name=report&search_path=public&connect_timeout=5"
+    )
     assert(o.host == "db.example.com" and o.port == 6543)
     assert(o.user == "ada" and o.password == "s@cret" and o.database == "app db")
     assert(o.sslmode == "require" and o.timeout == 5)
@@ -730,8 +898,15 @@ end
 
 local function options_have_defaults_test()
     local o = postgres.options("postgresql://")
-    assert(o.host == "localhost" and o.port == 5432 and o.user == "postgres" and o.database == "postgres")
-    assert(o.sslmode == "prefer" and o.password == nil and o.pool == nil and o.statement_cache == 100)
+    assert(
+        o.host == "localhost"
+            and o.port == 5432
+            and o.user == "postgres"
+            and o.database == "postgres"
+    )
+    assert(
+        o.sslmode == "prefer" and o.password == nil and o.pool == nil and o.statement_cache == 100
+    )
     o = postgres.options("postgres://grace@[::1]/")
     assert(o.host == "::1" and o.port == 5432 and o.user == "grace" and o.database == "grace")
     o = postgres.options("postgres:///reports")
@@ -739,26 +914,47 @@ local function options_have_defaults_test()
 end
 
 local function options_merge_a_table_test()
-    local o = postgres.options("postgres://ada@localhost/app", { pool = 4, password = "pw", application_name = "worker" })
+    local o = postgres.options("postgres://ada@localhost/app", {
+        pool = 4,
+        password = "pw",
+        application_name = "worker",
+    })
     assert(o.pool == 4 and o.password == "pw" and o.parameters.application_name == "worker")
     o = postgres.options({ host = "h", user = "u", parameters = { search_path = "s" } })
     assert(o.host == "h" and o.database == "u" and o.parameters.search_path == "s")
 end
 
 local function options_reject_bad_values_test()
-    raises(function() postgres.options("mysql://localhost") end, "postgres://")
-    raises(function() postgres.options({ hots = "x" }) end, "unknown option 'hots'")
-    raises(function() postgres.options({ port = "x" }) end, "'port' must be a number")
-    raises(function() postgres.options("postgres://h/db?sslmode=verify-ca") end, "unknown sslmode")
-    raises(function() postgres.options({ pool = 0 }) end, "'pool'")
-    raises(function() postgres.options(5) end, "connection URL")
+    raises(function()
+        postgres.options("mysql://localhost")
+    end, "postgres://")
+
+    raises(function()
+        postgres.options({ hots = "x" })
+    end, "unknown option 'hots'")
+
+    raises(function()
+        postgres.options({ port = "x" })
+    end, "'port' must be a number")
+
+    raises(function()
+        postgres.options("postgres://h/db?sslmode=verify-ca")
+    end, "unknown sslmode")
+
+    raises(function()
+        postgres.options({ pool = 0 })
+    end, "'pool'")
+
+    raises(function()
+        postgres.options(5)
+    end, "connection URL")
 end
 
 -- Startup and authentication --------------------------------------------
 
 local function connect_sends_the_startup_settings_test()
     local server <close> = start()
-    local db <close> = postgres.connect(server.url .. "&application_name=tests")
+    local db <close> = postgres.connect(`$(server.url)&application_name=tests`)
     local settings = server.startups[1]
     assert(settings.user == "ada" and settings.database == "app")
     assert(settings.client_encoding == "UTF8" and settings.application_name == "tests")
@@ -769,7 +965,12 @@ end
 
 local function connect_with_an_options_table_test()
     local server <close> = start()
-    local db <close> = postgres.connect({ host = "127.0.0.1", port = server.port, user = "grace", sslmode = "disable" })
+    local db <close> = postgres.connect({
+        host = "127.0.0.1",
+        port = server.port,
+        user = "grace",
+        sslmode = "disable",
+    })
     assert(server.startups[1].user == "grace" and server.startups[1].database == "grace")
     assert(db:query("select 1 as one")[1].one == 1)
 end
@@ -813,7 +1014,10 @@ end
 
 local function a_missing_password_is_an_error_test()
     local server <close> = start({ auth = "scram" })
-    local code, err = code_of(postgres.connect, `postgres://ada@127.0.0.1:$(server.port)/app?sslmode=disable`)
+    local code, err = code_of(
+        postgres.connect,
+        `postgres://ada@127.0.0.1:$(server.port)/app?sslmode=disable`
+    )
     assert(code == "28P01" and err.message:find("asks for a password"))
 end
 
@@ -828,7 +1032,11 @@ local function a_refused_connection_is_an_error_test()
     local url = server.url
     Server.__close(server)
     local code, err = code_of(postgres.connect, url)
-    assert(code == "08001" and err.message:find("^cannot connect to 127.0.0.1:%d+: Connection refused$"), err.message)
+    assert(
+        code == "08001"
+            and err.message:find("^cannot connect to 127.0.0.1:%d+: Connection refused$"),
+        err.message
+    )
     assert(err.timeout == nil)
 end
 
@@ -837,33 +1045,58 @@ local function a_timeout_bounds_the_connection_test()
     local listener <close> = network.tcp.bind("127.0.0.1", 0)
     local _, port = listener:getsockname()
     local held = {}
+
     local accepting = spawn(function()
         while true do
             held[#held + 1] = listener:accept()
         end
     end)
+
     local start_time = time.monotonic()
     -- The answer to the TLS request never comes.
-    local code, err = code_of(postgres.connect, `postgres://ada@127.0.0.1:$port/app?connect_timeout=1`, { timeout = 0.05 })
-    assert(code == "08001" and err.timeout == true and err.message:find("receive timeout"), err.message)
+    local code, err = code_of(
+        postgres.connect,
+        `postgres://ada@127.0.0.1:$port/app?connect_timeout=1`,
+        { timeout = 0.05 }
+    )
+    assert(
+        code == "08001" and err.timeout == true and err.message:find("receive timeout"),
+        err.message
+    )
     -- The handshake of a direct negotiation never ends.
-    code, err = code_of(postgres.connect, `postgres://ada@127.0.0.1:$port/app?sslmode=require&sslnegotiation=direct`, { timeout = 0.05 })
-    assert(code == "08001" and err.timeout == true and err.message:find("TLS handshake timeout"), err.message)
+    code, err = code_of(
+        postgres.connect,
+        `postgres://ada@127.0.0.1:$port/app?sslmode=require&sslnegotiation=direct`,
+        { timeout = 0.05 }
+    )
+    assert(
+        code == "08001" and err.timeout == true and err.message:find("TLS handshake timeout"),
+        err.message
+    )
     -- The answer to the startup message never comes.
-    code, err = code_of(postgres.connect, `postgres://ada@127.0.0.1:$port/app?sslmode=disable`, { timeout = 0.05 })
-    assert(code == "08006" and err.timeout == true and err.message:find("receive timeout"), err.message)
+    code, err = code_of(postgres.connect, `postgres://ada@127.0.0.1:$port/app?sslmode=disable`, {
+        timeout = 0.05,
+    })
+    assert(
+        code == "08006" and err.timeout == true and err.message:find("receive timeout"),
+        err.message
+    )
     assert((time.monotonic() - start_time):seconds() < 5)
     coroutine.close(accepting)
+
     for i = 1, #held do
         held[i]:close()
     end
+
     -- The timeout reaches the connection itself.
     local connect = network.tcp.connect
     local seen
+
     network.tcp.connect = function(host, to, options)
         seen = options
         return connect(host, to, options)
     end
+
     local server <close> = start()
     local db <close> = postgres.connect(server.url, { timeout = 3 })
     network.tcp.connect = connect
@@ -881,15 +1114,24 @@ end
 
 local function sslmode_require_needs_tls_test()
     local server <close> = start()
-    local code, err = code_of(postgres.connect, `postgres://ada@127.0.0.1:$(server.port)/app?sslmode=require`)
+    local code, err = code_of(
+        postgres.connect,
+        `postgres://ada@127.0.0.1:$(server.port)/app?sslmode=require`
+    )
     assert(code == "08001" and err.message:find("does not offer TLS"))
-    code = code_of(postgres.connect, `postgres://ada@127.0.0.1:$(server.port)/app?sslmode=verify-full`)
+    code = code_of(
+        postgres.connect,
+        `postgres://ada@127.0.0.1:$(server.port)/app?sslmode=verify-full`
+    )
     assert(code == "08001")
 end
 
 local function a_failed_handshake_is_an_error_test()
     local server <close> = start({ tls = "S" })
-    local code, err = code_of(postgres.connect, `postgres://ada@127.0.0.1:$(server.port)/app?sslmode=require`)
+    local code, err = code_of(
+        postgres.connect,
+        `postgres://ada@127.0.0.1:$(server.port)/app?sslmode=require`
+    )
     assert(code == "08001" and err.message:find("TLS handshake failed"), err.message)
     assert(err.timeout == nil and server.tls_requests == 1 and #server.startups == 0)
 end
@@ -940,9 +1182,11 @@ local function a_session_runs_over_tls_test()
     local big = string.rep("0123456789abcdef", 8192)
     assert(db:run("insert into t values ($1, $2)", 1, big) == 1)
     assert(db:query("select body from t where id = $1", 1)[1].body == big)
+
     db:transaction(function(tx)
         tx:run("insert into t values ($1, $2)", 2, "two")
     end)
+
     assert(#db:query("select id from t") == 2)
 end
 
@@ -951,9 +1195,19 @@ local function sslmode_verify_full_checks_the_certificate_test()
     local url = `postgres://ada@localhost:$(server.port)/app?sslmode=verify-full`
     -- The authorities of the system do not know the test certificate.
     local code, err = code_of(postgres.connect, url)
-    assert(code == "08001" and err.message:find("certificate verification failed for localhost"), err.message)
-    code, err = code_of(postgres.connect, url, { tls = { ca = TEST_CA, servername = "other.test" } })
-    assert(code == "08001" and err.message:find("certificate verification failed for other.test"), err.message)
+    assert(
+        code == "08001" and err.message:find("certificate verification failed for localhost"),
+        err.message
+    )
+    code, err = code_of(
+        postgres.connect,
+        url,
+        { tls = { ca = TEST_CA, servername = "other.test" } }
+    )
+    assert(
+        code == "08001" and err.message:find("certificate verification failed for other.test"),
+        err.message
+    )
     assert(#server.startups == 0)
     local db <close> = postgres.connect(url, { tls = { ca = TEST_CA } })
     assert(db.secure and db:query("select 1 as one")[1].one == 1)
@@ -961,10 +1215,14 @@ end
 
 local function sslmode_require_accepts_any_certificate_test()
     local server <close> = start({ tls = SERVER_TLS })
+
     do
-        local db <close> = postgres.connect(`postgres://ada@127.0.0.1:$(server.port)/app?sslmode=require`)
+        local db <close> = postgres.connect(
+            `postgres://ada@127.0.0.1:$(server.port)/app?sslmode=require`
+        )
         assert(db.secure and db:query("select 1 as one")[1].one == 1)
     end
+
     -- The default sslmode uses the TLS that the server offers.
     local db <close> = postgres.connect(`postgres://ada@127.0.0.1:$(server.port)/app`)
     assert(db.secure and db:query("select 2 as two")[1].two == 2)
@@ -973,37 +1231,54 @@ end
 
 local function a_pool_and_a_listener_run_over_tls_test()
     local server <close> = start({ tls = SERVER_TLS })
-    local pool <close> = postgres.connect(`postgres://ada@localhost:$(server.port)/app?sslmode=verify-full`, {
-        tls = { ca = TEST_CA }, pool = 2,
-    })
+    local pool <close> = postgres.connect(
+        `postgres://ada@localhost:$(server.port)/app?sslmode=verify-full`,
+        {
+            tls = { ca = TEST_CA },
+            pool = 2,
+        }
+    )
+
     local listener = spawn(function()
         for channel, payload in pool:listen("events") do
             return `$channel=$payload`
         end
     end)
-    pump(function() return next(server.listeners) ~= nil end)
+
+    pump(function()
+        return next(server.listeners) ~= nil
+    end)
+
     pool:notify("events", "over TLS")
     local ok, got = coroutine.resume(listener)
     assert(ok and got == "events=over TLS", tostring(got))
+
     for i = 1, #server.sessions do
         assert(server.sessions[i].secure)
     end
 end
 
 local function direct_negotiation_starts_with_tls_test()
-    local server <close> = start({ direct = { server = true, cert = TEST_CERT, key = TEST_KEY, alpn = { "postgresql" } } })
+    local server <close> = start({
+        direct = { server = true, cert = TEST_CERT, key = TEST_KEY, alpn = { "postgresql" } },
+    })
     local url = `postgres://ada@localhost:$(server.port)/app?sslmode=verify-full&sslnegotiation=direct`
     local db <close> = postgres.connect(url, { tls = { ca = TEST_CA } })
     assert(db.secure == true and server.tls_requests == 0)
     assert(server.sessions[1].alpn == "postgresql")
     assert(db:query("select 1 as one")[1].one == 1)
     local code, err = code_of(postgres.connect, url)
-    assert(code == "08001" and err.message:find("certificate verification failed for localhost"), err.message)
+    assert(
+        code == "08001" and err.message:find("certificate verification failed for localhost"),
+        err.message
+    )
 end
 
 local function direct_negotiation_needs_the_protocol_test()
     -- A TLS server that speaks another protocol chooses nothing through ALPN.
-    local server <close> = start({ direct = { server = true, cert = TEST_CERT, key = TEST_KEY, alpn = { "http/1.1" } } })
+    local server <close> = start({
+        direct = { server = true, cert = TEST_CERT, key = TEST_KEY, alpn = { "http/1.1" } },
+    })
     local url = `postgres://ada@localhost:$(server.port)/app?sslmode=require&sslnegotiation=direct`
     local code, err = code_of(postgres.connect, url)
     assert(code == "08001", err.message)
@@ -1033,7 +1308,11 @@ end
 local function exec_raises_the_first_error_test()
     local server <close> = start()
     local db <close> = postgres.connect(server.url)
-    local code = code_of(db.exec, db, "create table t (a integer); select * from missing; create table u (a integer)")
+    local code = code_of(
+        db.exec,
+        db,
+        "create table t (a integer); select * from missing; create table u (a integer)"
+    )
     assert(code == "42P01")
     assert(#server.log == 2)
     assert(db:run("insert into t values (1)") == 1)
@@ -1048,9 +1327,11 @@ local function query_returns_rows_keyed_by_column_test()
     assert(rows.command == "SELECT 2")
     assert(table.concat(rows.columns, ",") == "id,name")
     local names = {}
+
     for row in db:query("select name from users where id <> $1 and id <> $2 order by id", 1, 3) do
         names[#names + 1] = row.name
     end
+
     assert(table.concat(names, ",") == "Grace")
 end
 
@@ -1060,18 +1341,23 @@ local function a_result_iterates_more_than_once_test()
     seed(db)
     local rows = db:query("select id from users order by id")
     local total = 0
+
     for row in rows do
         total = total + row.id
+
         if row.id == 2 then
             break
         end
     end
+
     for row in rows do
         total = total + row.id
     end
+
     assert(total == 9)
     local empty = db:query("select id from users where id > $1", 10)
     assert(#empty == 0)
+
     for _ in empty do
         error("an empty result has no rows")
     end
@@ -1101,17 +1387,66 @@ end
 
 local TYPES = {
     columns = {
-        { "b", 16 }, { "i2", 21 }, { "i4", 23 }, { "i8", 20 }, { "f4", 700 }, { "f8", 701 }, { "num", 1700 },
-        { "t", 25 }, { "vc", 1043 }, { "raw", 17 }, { "js", 114 }, { "jsb", 3802 }, { "ts", 1114 },
-        { "tstz", 1184 }, { "d", 1082 }, { "id", 2950 }, { "span", 1186 }, { "nothing", 25 },
+        { "b", 16 },
+        { "i2", 21 },
+        { "i4", 23 },
+        { "i8", 20 },
+        { "f4", 700 },
+        { "f8", 701 },
+        { "num", 1700 },
+        { "t", 25 },
+        { "vc", 1043 },
+        { "raw", 17 },
+        { "js", 114 },
+        { "jsb", 3802 },
+        { "ts", 1114 },
+        { "tstz", 1184 },
+        { "d", 1082 },
+        { "id", 2950 },
+        { "span", 1186 },
+        { "nothing", 25 },
     },
     rows = {
         {
-            "t", "-7", "2147483647", "9223372036854775807", "1.5", "-0.1", "12345678901234567890.123456789",
-            "h\u{e9}llo", "v", "\\x00ff10", '{"a":[1,2]}', "[true,null]", "2026-07-02 13:15:00.25",
-            "2026-07-02 15:15:00+02", "2026-07-02", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "1 day", nil,
+            "t",
+            "-7",
+            "2147483647",
+            "9223372036854775807",
+            "1.5",
+            "-0.1",
+            "12345678901234567890.123456789",
+            "h\u{e9}llo",
+            "v",
+            "\\x00ff10",
+            '{"a":[1,2]}',
+            "[true,null]",
+            "2026-07-02 13:15:00.25",
+            "2026-07-02 15:15:00+02",
+            "2026-07-02",
+            "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+            "1 day",
+            nil,
         },
-        { "f", "0", "0", "0", "NaN", "Infinity", "NaN", "", "", "\\x", "3", '"s"', "infinity", "-infinity", "0044-03-15 BC", "", "", nil },
+        {
+            "f",
+            "0",
+            "0",
+            "0",
+            "NaN",
+            "Infinity",
+            "NaN",
+            "",
+            "",
+            "\\x",
+            "3",
+            '"s"',
+            "infinity",
+            "-infinity",
+            "0044-03-15 BC",
+            "",
+            "",
+            nil,
+        },
     },
     tag = "SELECT 2",
 }
@@ -1122,7 +1457,9 @@ local function common_types_convert_test()
     local rows = db:query("select types")
     local r = rows[1]
     assert(r.b == true and r.i2 == -7 and r.i4 == 2147483647 and r.i8 == math.maxinteger)
-    assert(math.type(r.i8) == "integer" and r.f4 == 1.5 and r.f8 == -0.1 and math.type(r.f4) == "float")
+    assert(
+        math.type(r.i8) == "integer" and r.f4 == 1.5 and r.f8 == -0.1 and math.type(r.f4) == "float"
+    )
     assert(math.type(r.num) == "decimal" and r.num == 12345678901234567890.123456789d)
     assert(r.t == "h\u{e9}llo" and r.vc == "v" and r.id == "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")
     assert(type(r.raw) == "vector" and #r.raw == 3 and vector.get(r.raw, 1) == 255)
@@ -1139,17 +1476,43 @@ end
 
 local function arrays_convert_test()
     local server <close> = start({ canned = { ["select arrays"] = {
-        columns = { { "ints", 1007 }, { "texts", 1009 }, { "grid", 1016 }, { "flags", 1000 }, { "nums", 1231 }, { "none", 1009 }, { "stamps", 1185 }, { "blobs", 1001 }, { "bounded", 1007 }, { "docs", 3807 } },
-        rows = { {
-            "{1,2,NULL,4}", '{plain,"with, comma","quo\\"te","back\\\\slash",NULL,"NULL",""}', "{{1,2},{3,4}}", "{t,f}", "{1.50,NaN}", "{}",
-            '{"2026-07-02 13:15:00+00"}', '{"\\\\x6869"}', "[0:1]={7,8}", '{"{\\"a\\": 1}"}',
-        } },
+        columns = {
+            { "ints", 1007 },
+            { "texts", 1009 },
+            { "grid", 1016 },
+            { "flags", 1000 },
+            { "nums", 1231 },
+            { "none", 1009 },
+            { "stamps", 1185 },
+            { "blobs", 1001 },
+            { "bounded", 1007 },
+            { "docs", 3807 },
+        },
+        rows = {
+            {
+                "{1,2,NULL,4}",
+                '{plain,"with, comma","quo\\"te","back\\\\slash",NULL,"NULL",""}',
+                "{{1,2},{3,4}}",
+                "{t,f}",
+                "{1.50,NaN}",
+                "{}",
+                '{"2026-07-02 13:15:00+00"}',
+                '{"\\\\x6869"}',
+                "[0:1]={7,8}",
+                '{"{\\"a\\": 1}"}',
+            },
+        },
         tag = "SELECT 1",
     } } })
     local db <close> = postgres.connect(server.url)
     local r = db:query("select arrays")[1]
     assert(#r.ints == 4 and r.ints[2] == 2 and r.ints[3] == postgres.null and r.ints[4] == 4)
-    assert(#r.texts == 7 and r.texts[2] == "with, comma" and r.texts[3] == 'quo"te' and r.texts[4] == "back\\slash")
+    assert(
+        #r.texts == 7
+            and r.texts[2] == "with, comma"
+            and r.texts[3] == 'quo"te'
+            and r.texts[4] == "back\\slash"
+    )
     assert(r.texts[5] == postgres.null and r.texts[6] == "NULL" and r.texts[7] == "")
     assert(r.grid[2][1] == 3 and #r.grid == 2 and r.flags[1] == true and r.flags[2] == false)
     assert(r.nums[1] == 1.5d and r.nums[2] ~= r.nums[2] and #r.none == 0)
@@ -1158,11 +1521,21 @@ local function arrays_convert_test()
 end
 
 local function a_decoder_can_be_added_test()
-    local server <close> = start({ canned = { ["select point"] = { columns = { { "p", 600 } }, rows = { { "(1,2)" } }, tag = "SELECT 1" } } })
+    local server <close> = start({
+        canned = {
+            ["select point"] = {
+                columns = { { "p", 600 } },
+                rows = { { "(1,2)" } },
+                tag = "SELECT 1",
+            },
+        },
+    })
+
     postgres.decoders[600] = function(text)
         local x, y = text:match("^%((.-),(.-)%)$")
         return { x = tonumber(x), y = tonumber(y) }
     end
+
     local db <close> = postgres.connect(server.url)
     local p = db:query("select point")[1].p
     postgres.decoders[600] = nil
@@ -1171,10 +1544,12 @@ end
 
 local function echo(params)
     local columns, row = {}, {}
+
     for i = 1, params.n do
         columns[i] = { `p$i`, type(params[i]) == "vector" and 17 or 25 }
-        row[i] = type(params[i]) == "vector" and "\\x" .. hex(params[i]) or params[i]
+        row[i] = type(params[i]) == "vector" and `\\x$(hex(params[i]))` or params[i]
     end
+
     return { columns = columns, rows = { row }, tag = "SELECT 1" }
 end
 
@@ -1182,32 +1557,65 @@ local function parameters_encode_test()
     local server <close> = start({ canned = { ["select echo"] = echo } })
     local db <close> = postgres.connect(server.url)
     local at = time.instant(1782998100, 250000000)
-    local r = db:query("select echo", true, false, 42, 1.5, 0 / 0, -math.huge, 2n ^ 70, 19.99d, "h\u{e9}",
-        vector.fromstring("a\0b"), at, at:at(time.zone("America/New_York")), { a = { 1, 2 } }, 1e100)[1]
-    assert(r.p1 == "t" and r.p2 == "f" and r.p3 == "42" and r.p4 == "1.5" and r.p5 == "NaN" and r.p6 == "-Infinity")
+    local r = db:query(
+        "select echo",
+        true,
+        false,
+        42,
+        1.5,
+        0 / 0,
+        -math.huge,
+        2n ^ 70,
+        19.99d,
+        "h\u{e9}",
+        vector.fromstring("a\0b"),
+        at,
+        at:at(time.zone("America/New_York")),
+        { a = { 1, 2 } },
+        1e100
+    )[1]
+    assert(
+        r.p1 == "t"
+            and r.p2 == "f"
+            and r.p3 == "42"
+            and r.p4 == "1.5"
+            and r.p5 == "NaN"
+            and r.p6 == "-Infinity"
+    )
     assert(r.p7 == "1180591620717411303424" and r.p8 == "19.99" and r.p9 == "h\u{e9}")
     assert(type(r.p10) == "vector" and vector.tostring(r.p10) == "a\0b")
     assert(r.p11 == "2026-07-02 13:15:00.250000+00" and r.p12 == r.p11)
     assert(r.p13 == '{"a":[1,2]}' and r.p14 == "1e+100")
-    raises(function() db:query("select echo", print) end, "cannot bind a value of type function")
+
+    raises(function()
+        db:query("select echo", print)
+    end, "cannot bind a value of type function")
+
     assert(db:query("select echo", 1)[1].p1 == "1")
 end
 
 local function array_parameters_encode_test()
     local server <close> = start({ canned = { ["select echo"] = echo } })
     local db <close> = postgres.connect(server.url)
-    local r = db:query("select echo",
+    local r = db:query(
+        "select echo",
         postgres.array({ 1, 2, 3 }),
         postgres.array({ "a", 'q"uote', "back\\slash", postgres.null, "" }),
         postgres.array({ { 1, 2 }, { 3, 4 } }),
         postgres.array({ true, 1.5, vector.fromstring("hi") }),
-        postgres.array({}))[1]
+        postgres.array({})
+    )[1]
     assert(r.p1 == "{1,2,3}")
     assert(r.p2 == '{"a","q\\"uote","back\\\\slash",NULL,""}')
     assert(r.p3 == "{{1,2},{3,4}}" and r.p4 == '{t,1.5,"\\\\x6869"}' and r.p5 == "{}")
     -- The text that the client writes is the text that it reads.
     local back = postgres.decoders[1009](r.p2)
-    assert(back[2] == 'q"uote' and back[3] == "back\\slash" and back[4] == postgres.null and back[5] == "")
+    assert(
+        back[2] == 'q"uote'
+            and back[3] == "back\\slash"
+            and back[4] == postgres.null
+            and back[5] == ""
+    )
 end
 
 local function large_values_pass_in_both_directions_test()
@@ -1222,8 +1630,14 @@ end
 
 local function a_server_error_is_an_error_object_test()
     local server <close> = start({ canned = { ["select fail"] = { error = {
-        severity = "ERROR", code = "23505", message = 'duplicate key value violates unique constraint "users_pkey"',
-        detail = "Key (id)=(1) already exists.", hint = "Choose another key.", position = 8, constraint = "users_pkey", table = "users",
+        severity = "ERROR",
+        code = "23505",
+        message = 'duplicate key value violates unique constraint "users_pkey"',
+        detail = "Key (id)=(1) already exists.",
+        hint = "Choose another key.",
+        position = 8,
+        constraint = "users_pkey",
+        table = "users",
     } } } })
     local db <close> = postgres.connect(server.url)
     local ok, err = catch db:query("select fail")
@@ -1261,13 +1675,21 @@ local function close_ends_the_session_test()
     local db = postgres.connect(server.url)
     db:close()
     db:close()
-    pump(function() return server.terminated == 1 end)
+
+    pump(function()
+        return server.terminated == 1
+    end)
+
     assert(code_of(db.query, db, "select 1") == "08003")
+
     do
         local scoped <close> = postgres.connect(server.url)
         assert(scoped:query("select 1 as one")[1].one == 1)
     end
-    pump(function() return server.terminated == 2 end)
+
+    pump(function()
+        return server.terminated == 2
+    end)
 end
 
 -- Prepared statements ---------------------------------------------------
@@ -1276,12 +1698,16 @@ local function statements_are_prepared_once_test()
     local server <close> = start()
     local db <close> = postgres.connect(server.url)
     seed(db)
+
     for i = 1, 5 do
         assert(db:query("select name from users where id = $1", 1)[1].name == "Ada")
         assert(db:run("update users set age = $1 where id = $2", 30 + i, 1) == 1)
     end
+
     assert(server.parses == 2)
-    assert(server.binds[1].name == "lus_1" and server.binds[2].name == "lus_2" and #server.binds == 10)
+    assert(
+        server.binds[1].name == "lus_1" and server.binds[2].name == "lus_2" and #server.binds == 10
+    )
 end
 
 local function the_statement_cache_is_bounded_test()
@@ -1331,11 +1757,13 @@ local function transaction_commits_and_returns_test()
     local server <close> = start()
     local db <close> = postgres.connect(server.url)
     seed(db)
+
     local a, b = db:transaction(function(tx)
         assert(tx == db)
         tx:run("update users set age = $1 where id = $2", 99, 1)
         return "done", 2
     end)
+
     assert(a == "done" and b == 2)
     assert(db:query("select age from users where id = 1")[1].age == 99)
     assert(server.log[#server.log - 1] == "COMMIT")
@@ -1345,10 +1773,12 @@ local function transaction_rolls_back_on_error_test()
     local server <close> = start()
     local db <close> = postgres.connect(server.url)
     seed(db)
+
     local ok, err = catch db:transaction(function(tx)
         tx:run("delete from users")
         error({ reason = "stop" })
     end)
+
     assert(not ok and err.reason == "stop")
     assert(#db:query("select id from users") == 3)
     assert(server.sessions[1].tx == "I")
@@ -1358,20 +1788,27 @@ local function nested_transactions_are_savepoints_test()
     local server <close> = start()
     local db <close> = postgres.connect(server.url)
     seed(db)
+
     db:transaction(function(tx)
         tx:run("update users set age = 1 where id = 1")
+
         local ok = catch tx:transaction(function(inner)
             inner:run("update users set age = 2 where id = 2")
+
             inner:transaction(function(deep)
                 deep:run("update users set age = 3 where id = 3")
             end)
+
             error("undo the inner work")
         end)
+
         assert(not ok)
+
         tx:transaction(function(inner)
             inner:run("update users set name = 'kept' where id = 2")
         end)
     end)
+
     local rows = db:query("select age, name from users order by id")
     assert(rows[1].age == 1 and rows[2].age == 45 and rows[2].name == "kept" and rows[3].age == 17)
 end
@@ -1380,10 +1817,12 @@ local function a_commit_of_a_failed_transaction_raises_test()
     local server <close> = start()
     local db <close> = postgres.connect(server.url)
     seed(db)
+
     local code = code_of(db.transaction, db, function(tx)
         tx:run("update users set age = 1 where id = 1")
         assert(not catch tx:query("select * from missing"))
     end)
+
     assert(code == "25P02")
     assert(db:query("select age from users where id = 1")[1].age == 36)
 end
@@ -1396,15 +1835,25 @@ local function a_result_is_a_query_source_test()
     seed(db)
     local users = db:query("select id, name, age from users")
     local names = {}
+
     for row in query(@users as u where u.age > 18 select u.name order by u.name desc) do
         names[#names + 1] = row.name
     end
+
     assert(table.concat(names, ",") == "Grace,Ada")
     local orders = { { user = 1, total = 5 }, { user = 1, total = 7 }, { user = 3, total = 1 } }
     local totals = {}
-    for row in query(@users as u, orders as o where u.id == o.user select u.name, sum(o.total) as total group by u.name order by u.name) do
+
+    for row in query(
+        @users as u, orders as o
+            where u.id == o.user
+            select u.name, sum(o.total) as total
+            group by u.name
+            order by u.name
+    ) do
         totals[#totals + 1] = `$(row.name)=$(row.total)`
     end
+
     assert(table.concat(totals, ",") == "Ada=12,Linus=1")
     assert(debug.queryplan(@users as u select u.name):find("__query"))
 end
@@ -1426,26 +1875,37 @@ local function a_pool_waits_for_a_free_connection_test()
     local pool <close> = postgres.connect(server.url, { pool = 2 })
     local finished = {}
     local workers = {}
+
     local function work()
         local rows = pool:query("select hold()")
         finished[#finished + 1] = rows[1].held
     end
+
     for i = 1, 5 do
         workers[i] = spawn(work)
     end
-    pump(function() return server.holding == 2 end)
+
+    pump(function()
+        return server.holding == 2
+    end)
+
     for _ = 1, 20 do
         turn()
     end
+
     -- Two calls hold the two connections and the other three wait.
     assert(#server.sessions == 2 and #finished == 0 and server.holding == 2)
+
     for i = 1, 5 do
         assert(coroutine.status(workers[i]) == "suspended")
     end
+
     server.released = true
+
     for i = 1, 5 do
         assert(coroutine.resume(workers[i]))
     end
+
     assert(#finished == 5 and #server.sessions == 2)
     assert(pool:query("select 1 as one")[1].one == 1)
 end
@@ -1453,14 +1913,23 @@ end
 local function a_pool_waits_from_the_main_chunk_test()
     local server <close> = start({ canned = { ["select hold()"] = hold } })
     local pool <close> = postgres.connect(server.url, { pool = 1 })
-    local worker = spawn(function() return pool:query("select hold()")[1].held end)
-    pump(function() return server.holding == 1 end)
+
+    local worker = spawn(function()
+        return pool:query("select hold()")[1].held
+    end)
+
+    pump(function()
+        return server.holding == 1
+    end)
+
     spawn(function()
         for _ = 1, 10 do
             coroutine.yield()
         end
+
         server.released = true
     end)
+
     -- The only connection is taken, so this call waits for the worker.
     assert(pool:query("select 1 as one")[1].one == 1)
     assert(select(2, coroutine.resume(worker)) == true)
@@ -1471,22 +1940,28 @@ local function a_pool_transaction_holds_one_connection_test()
     local server <close> = start()
     local pool <close> = postgres.connect(server.url, { pool = 2 })
     seed(pool)
+
     local result = pool:transaction(function(tx)
         tx:run("update users set age = 50 where id = 1")
         -- The methods of the pool use the connection of the transaction here.
         pool:run("update users set age = 51 where id = 2")
         assert(pool:query("select age from users where id = 1")[1].age == 50)
+
         pool:transaction(function(inner)
             assert(inner == tx)
             inner:run("update users set age = 52 where id = 3")
         end)
+
         return "ok"
     end)
+
     assert(result == "ok" and #server.sessions == 1)
+
     local ok, err = catch pool:transaction(function(tx)
         tx:run("delete from users")
         error("no")
     end)
+
     assert(not ok and tostring(err):find("no"))
     assert(#pool:query("select id from users") == 3 and #server.sessions == 1)
 end
@@ -1515,7 +1990,11 @@ local function a_closed_pool_refuses_calls_test()
     local pool = postgres.connect(server.url, { pool = 2 })
     assert(pool:query("select 1 as one")[1].one == 1)
     pool:close()
-    pump(function() return server.terminated == 1 end)
+
+    pump(function()
+        return server.terminated == 1
+    end)
+
     assert(code_of(pool.query, pool, "select 1") == "08003")
     assert(code_of(pool.listen, pool, "events") == "08003")
 end
@@ -1525,8 +2004,15 @@ end
 local function closing_a_waiting_coroutine_discards_the_connection_test()
     local server <close> = start({ canned = { ["select hold()"] = hold } })
     local db <close> = postgres.connect(server.url)
-    local worker = spawn(function() db:query("select hold()") end)
-    pump(function() return server.holding == 1 end)
+
+    local worker = spawn(function()
+        db:query("select hold()")
+    end)
+
+    pump(function()
+        return server.holding == 1
+    end)
+
     assert(code_of(db.query, db, "select 1") == "55006")
     coroutine.close(worker)
     assert(code_of(db.query, db, "select 1") == "08003")
@@ -1536,9 +2022,19 @@ end
 local function a_pool_survives_a_closed_coroutine_test()
     local server <close> = start({ canned = { ["select hold()"] = hold } })
     local pool <close> = postgres.connect(server.url, { pool = 1 })
-    local worker = spawn(function() pool:query("select hold()") end)
-    local waiting = spawn(function() return pool:query("select 2 as two")[1].two end)
-    pump(function() return server.holding == 1 end)
+
+    local worker = spawn(function()
+        pool:query("select hold()")
+    end)
+
+    local waiting = spawn(function()
+        return pool:query("select 2 as two")[1].two
+    end)
+
+    pump(function()
+        return server.holding == 1
+    end)
+
     coroutine.close(worker)
     -- The waiting call gets a new connection in place of the discarded one.
     local ok, two = coroutine.resume(waiting)
@@ -1552,16 +2048,25 @@ local function closing_a_coroutine_inside_a_transaction_discards_it_test()
     local server <close> = start({ canned = { ["select hold()"] = hold } })
     local pool <close> = postgres.connect(server.url, { pool = 2 })
     seed(pool)
+
     local worker = spawn(function()
         pool:transaction(function(tx)
             tx:run("delete from users")
             tx:query("select hold()")
         end)
     end)
-    pump(function() return server.holding == 1 end)
+
+    pump(function()
+        return server.holding == 1
+    end)
+
     coroutine.close(worker)
     server.released = true
-    pump(function() return server.live == 0 end)
+
+    pump(function()
+        return server.live == 0
+    end)
+
     -- The fake server shares one database, so end the abandoned transaction.
     server.db:exec("ROLLBACK")
     assert(#pool:query("select id from users") == 3)
@@ -1574,16 +2079,23 @@ local function listen_iterates_over_notifications_test()
     local db <close> = postgres.connect(server.url)
     local other <close> = postgres.connect(server.url)
     local seen = {}
+
     local listener = spawn(function()
         for channel, payload, pid in db:listen("events", 'odd "name"') do
             seen[#seen + 1] = `$channel:$payload:$pid`
+
             if payload == "stop" then
                 break
             end
         end
+
         return "ended"
     end)
-    pump(function() return next(server.listeners) ~= nil end)
+
+    pump(function()
+        return next(server.listeners) ~= nil
+    end)
+
     other:notify("events", "one")
     other:exec("NOTIFY events, 'two'")
     other:notify('odd "name"')
@@ -1603,13 +2115,17 @@ local function notifications_wait_while_the_loop_runs_queries_test()
     seed(db)
     db:exec("NOTIFY early, 'nobody listens yet'")
     local other <close> = postgres.connect(server.url)
+
     spawn(function()
         while server.listeners.jobs == nil do
             coroutine.yield()
         end
+
         other:notify("jobs", "first")
     end)
+
     local seen = {}
+
     for channel, payload in db:listen("jobs") do
         if #seen == 0 then
             assert(channel == "jobs" and payload == "first")
@@ -1618,14 +2134,18 @@ local function notifications_wait_while_the_loop_runs_queries_test()
             assert(#db:query("select id from users") == 3)
             db:notify("jobs", "third")
         end
+
         seen[#seen + 1] = payload
+
         if payload == "third" then
             break
         end
+
         if #seen == 1 then
             assert(db:run("update users set age = 1") == 3)
         end
     end
+
     assert(table.concat(seen, ",") == "first,second,third")
 end
 
@@ -1633,21 +2153,31 @@ local function a_pool_listens_on_its_own_connection_test()
     local server <close> = start()
     local pool <close> = postgres.connect(server.url, { pool = 1 })
     local seen = {}
+
     local listener = spawn(function()
         for channel, payload in pool:listen("events") do
             seen[#seen + 1] = `$channel=$payload`
+
             if #seen == 2 then
                 break
             end
         end
     end)
-    pump(function() return next(server.listeners) ~= nil end)
+
+    pump(function()
+        return next(server.listeners) ~= nil
+    end)
+
     -- The loop holds no pooled connection, so the pool of one still serves.
     pool:notify("events", "a")
     pool:notify("events", "b")
     assert(coroutine.resume(listener))
     assert(table.concat(seen, ",") == "events=a,events=b")
-    pump(function() return server.terminated == 1 end)
+
+    pump(function()
+        return server.terminated == 1
+    end)
+
     assert(#server.sessions == 2)
 end
 
@@ -1655,12 +2185,17 @@ local function a_listener_waits_longer_than_the_timeout_test()
     local server <close> = start()
     local db <close> = postgres.connect(server.url, { timeout = 0.05 })
     local other <close> = postgres.connect(server.url)
+
     local listener = spawn(function()
         for _, payload in db:listen("events") do
             return payload
         end
     end)
-    pump(function() return next(server.listeners) ~= nil end)
+
+    pump(function()
+        return next(server.listeners) ~= nil
+    end)
+
     coroutine.sleep(0.2)
     assert(coroutine.status(listener) == "suspended")
     other:notify("events", "late")
@@ -1673,14 +2208,20 @@ end
 local function closing_a_listener_keeps_the_connection_test()
     local server <close> = start()
     local db <close> = postgres.connect(server.url)
+
     local listener = spawn(function()
         for _ in db:listen("events") do
         end
     end)
-    pump(function() return next(server.listeners) ~= nil end)
+
+    pump(function()
+        return next(server.listeners) ~= nil
+    end)
+
     for _ = 1, 5 do
         turn()
     end
+
     coroutine.close(listener)
     -- A coroutine closed between two messages has consumed nothing.
     assert(db:query("select 1 as one")[1].one == 1)
@@ -1704,12 +2245,15 @@ local function copy_from_takes_an_iterator_and_rows_test()
     local db <close> = postgres.connect(server.url)
     db:exec("create table items (id integer, name text)")
     local i = 0
+
     local count = db:copy_from("COPY items (id, name) FROM STDIN", function()
         i = i + 1
+
         if i <= 3 then
             return `$i\tn$i\n`
         end
     end)
+
     assert(count == 3)
     count = db:copy_from("COPY items FROM STDIN", {
         { 10, "tab\there" },
@@ -1720,7 +2264,11 @@ local function copy_from_takes_an_iterator_and_rows_test()
     assert(count == 4)
     assert(server.copied[2] == "10\ttab\\there\n11\t\\N\n12\tline\\nbreak \\\\ slash\n13\traw\n")
     local rows = db:query("select id, name from items where id >= 10 order by id")
-    assert(rows[1].name == "tab\there" and rows[2].name == nil and rows[3].name == "line\nbreak \\ slash")
+    assert(
+        rows[1].name == "tab\there"
+            and rows[2].name == nil
+            and rows[3].name == "line\nbreak \\ slash"
+    )
 end
 
 local function copy_from_passes_large_data_test()
@@ -1729,12 +2277,15 @@ local function copy_from_passes_large_data_test()
     db:exec("create table items (id integer, name text)")
     local i = 0
     local name = string.rep("x", 500)
+
     local count = db:copy_from("COPY items FROM STDIN", function()
         i = i + 1
+
         if i <= 2000 then
             return { i, name }
         end
     end)
+
     assert(count == 2000 and #server.copied[1] > 1000000)
     assert(db:query("select count(*) as n from items")[1].n == 2000)
 end
@@ -1744,19 +2295,27 @@ local function a_failing_copy_source_stores_nothing_test()
     local db <close> = postgres.connect(server.url)
     db:exec("create table items (id integer, name text)")
     local i = 0
+
     local ok, err = catch db:copy_from("COPY items FROM STDIN", function()
         i = i + 1
+
         if i == 3 then
             error("the source broke", 0)
         end
+
         return `$i\tx\n`
     end)
+
     assert(not ok and err == "the source broke")
     assert(#server.copied == 0 and server.log[#server.log] ~= nil)
     assert(db:query("select count(*) as n from items")[1].n == 0)
     assert(code_of(db.copy_from, db, "select 1", "data") == "0A000")
     assert(code_of(db.copy_from, db, "COPY missing FROM STDIN", "1\n") == "42P01")
-    raises(function() db:copy_from("COPY items FROM STDIN", 5) end, "bad argument #2")
+
+    raises(function()
+        db:copy_from("COPY items FROM STDIN", 5)
+    end, "bad argument #2")
+
     assert(db:query("select 1 as one")[1].one == 1)
 end
 
@@ -1767,9 +2326,11 @@ local function copy_to_returns_the_data_test()
     local lines = db:copy_to("COPY users TO STDOUT")
     assert(#lines == 3 and type(lines[1]) == "vector")
     local text = {}
+
     for line in lines do
         text[#text + 1] = vector.tostring(line)
     end
+
     assert(table.concat(text) == "36\t1\tAda\n45\t2\tGrace\n17\t3\tLinus\n")
     assert(code_of(db.copy_to, db, "COPY missing TO STDOUT") == "42P01")
     assert(db:query("select 1 as one")[1].one == 1)
@@ -1789,8 +2350,15 @@ end
 local function one_connection_serves_one_coroutine_at_a_time_test()
     local server <close> = start({ canned = { ["select hold()"] = hold } })
     local db <close> = postgres.connect(server.url)
-    local worker = spawn(function() return db:query("select hold()")[1].held end)
-    pump(function() return server.holding == 1 end)
+
+    local worker = spawn(function()
+        return db:query("select hold()")[1].held
+    end)
+
+    pump(function()
+        return server.holding == 1
+    end)
+
     local code, err = code_of(db.query, db, "select 1")
     assert(code == "55006" and err.message:find("busy"))
     assert(code_of(db.exec, db, "select 1") == "55006")
@@ -1804,7 +2372,10 @@ local function a_timeout_discards_the_connection_test()
     local db <close> = postgres.connect(server.url, { timeout = 0.05 })
     assert(db:query("select 1 as one")[1].one == 1)
     local code, err = code_of(db.query, db, "select hold()")
-    assert(code == "08006" and err.timeout == true and err.message:find("receive timeout"), err.message)
+    assert(
+        code == "08006" and err.timeout == true and err.message:find("receive timeout"),
+        err.message
+    )
     assert(code_of(db.query, db, "select 1") == "08003")
     server.released = true
 end
@@ -1814,15 +2385,18 @@ local function many_coroutines_share_a_pool_test()
     local pool <close> = postgres.connect(server.url, { pool = 3 })
     seed(pool)
     local workers, total = {}, 0
+
     for i = 1, 30 do
         workers[i] = spawn(function()
             local row = pool:query("select age from users where id = $1", i % 3 + 1)[1]
             total = total + row.age
         end)
     end
+
     for i = 1, 30 do
         assert(coroutine.resume(workers[i]))
     end
+
     assert(total == 10 * (36 + 45 + 17))
     assert(#server.sessions <= 3 and server.parses <= 3)
 end
@@ -1831,10 +2405,12 @@ end
 
 local function write_migrations(dir, files)
     fs.createdirectory(dir, true)
+
     for name, text in pairs(files) do
         local f <close> = io.open(fs.path.join(dir, name), "w")
         f:write(text)
     end
+
     return dir
 end
 
@@ -1869,7 +2445,9 @@ local function migrate_runs_on_a_pool_test()
     files["0003_broken.sql"] = "CREATE TABLE extra (id INTEGER);\nINSERT INTO missing VALUES (1);"
     local dir = write_migrations("migrations_pool", files)
     local ok, err = catch migrate.up(pool, dir)
-    assert(not ok and migrate.iserror(err) and err.code == "failed" and err.name == "0003_broken.sql")
+    assert(
+        not ok and migrate.iserror(err) and err.code == "failed" and err.name == "0003_broken.sql"
+    )
     assert(postgres.iserror(err.cause) and err.cause.code == "42P01")
     -- The failed migration rolled back, and the two before it stay.
     assert(#pool:query("select name from schema_migrations") == 2)
@@ -1881,23 +2459,36 @@ end
 
 local function a_real_server_answers_test()
     local url = os.getenv("LUS_TEST_POSTGRES")
+
     if not url then
         skip("LUS_TEST_POSTGRES names no server")
     end
+
     local db <close> = postgres.connect(url)
-    local row = db:query("select $1::int4 + 1 as n, $2::text as t, $3::bytea as b, $4::numeric as d, $5::int4[] as a, now() as at, $6::jsonb as j",
-        41, "h\u{e9}", vector.fromstring("a\0b"), 1.5d, postgres.array({ 1, postgres.null, 3 }), { k = { 1 } })[1]
-    assert(row.n == 42 and row.t == "h\u{e9}" and vector.tostring(row.b) == "a\0b" and row.d == 1.5d)
+    local row = db:query(
+        "select $1::int4 + 1 as n, $2::text as t, $3::bytea as b, $4::numeric as d, $5::int4[] as a, now() as at, $6::jsonb as j",
+        41,
+        "h\u{e9}",
+        vector.fromstring("a\0b"),
+        1.5d,
+        postgres.array({ 1, postgres.null, 3 }),
+        { k = { 1 } }
+    )[1]
+    assert(
+        row.n == 42 and row.t == "h\u{e9}" and vector.tostring(row.b) == "a\0b" and row.d == 1.5d
+    )
     assert(row.a[1] == 1 and row.a[2] == postgres.null and row.a[3] == 3 and row.j.k[1] == 1)
     assert(type(row.at) == "userdata")
     db:exec("create temporary table lus_items (id int primary key, name text)")
     assert(db:copy_from("copy lus_items from stdin", { { 1, "a" }, { 2, postgres.null } }) == 2)
     assert(#db:copy_to("copy lus_items to stdout") == 2)
     assert(code_of(db.run, db, "insert into lus_items values ($1, $2)", 1, "dup") == "23505")
+
     assert(not catch db:transaction(function(tx)
         tx:run("delete from lus_items")
         error("undo")
     end))
+
     assert(db:query("select count(*) as n from lus_items")[1].n == 2)
     local next_event = db:listen("lus_events")
     db:notify("lus_events", "ping")

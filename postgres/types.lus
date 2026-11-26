@@ -1,0 +1,333 @@
+-- Converts the text of column values to Lus values and Lus values to the
+-- text of parameters.
+
+local types = {}
+
+local NULL = setmetatable({}, {
+    __tostring = function()
+        return "NULL"
+    end,
+})
+
+types.null = NULL
+
+-- Decoding --------------------------------------------------------------
+
+local function decode_bool(s)
+    return s == "t"
+end
+
+local function decode_integer(s)
+    return math.tointeger(s) or bigint(s)
+end
+
+local function decode_float(s)
+    if n = tonumber(s) then
+        return n * 1.0
+    end
+
+    if s == "NaN" then
+        return 0 / 0
+    end
+
+    return s:sub(1, 1) == "-" and -math.huge or math.huge
+end
+
+local function decode_numeric(s)
+    return decimal(s) or decode_float(s)
+end
+
+local function decode_bytea(s)
+    if s:sub(1, 2) == "\\x" then
+        return string.transcode(s:sub(3), "hex", "binary")
+    end
+
+    -- The escape format of servers that set bytea_output to escape.
+    local out = vector.create(#s)
+    local n, i, len = 0, 1, #s
+
+    while i <= len do
+        local c = s:byte(i)
+
+        if c == 92 then
+            if s:byte(i + 1) == 92 then
+                i = i + 2
+            else
+                c = tonumber(s:sub(i + 1, i + 3), 8)
+                i = i + 4
+            end
+        else
+            i = i + 1
+        end
+
+        vector.set(out, n, c)
+        n = n + 1
+    end
+
+    vector.resize(out, n)
+    return out
+end
+
+local function parse_instant(s)
+    local t = time.parse(s)
+
+    if to_instant = t.instant then
+        return to_instant(t)
+    end
+
+    return t
+end
+
+local function decode_time(s)
+    local last = s:byte(-1)
+
+    if last == nil or last < 48 or last > 57 then
+        return s
+    end
+
+    if ok, t = catch parse_instant(s) then
+        return t
+    end
+
+    return s
+end
+
+local function identity(s)
+    return s
+end
+
+-- Parses the array literal that starts at character `pos` of `s`, which is
+-- an opening brace, and returns the table and the position after it.
+local function parse_array(s, pos, decode)
+    local out, n = {}, 0
+    pos = pos + 1
+
+    if s:sub(pos, pos) == "}" then
+        return out, pos + 1
+    end
+
+    while true do
+        local c = s:sub(pos, pos)
+        n = n + 1
+
+        if c == "{" then
+            out[n], pos = parse_array(s, pos, decode)
+        elseif c == '"' then
+            local parts = {}
+            pos = pos + 1
+
+            while true do
+                local at = s:find('[\\"]', pos)
+
+                if at == nil then
+                    error("unterminated array element", 0)
+                end
+
+                parts[#parts + 1] = s:sub(pos, at - 1)
+
+                if s:sub(at, at) == '"' then
+                    pos = at + 1
+                    break
+                end
+
+                parts[#parts + 1] = s:sub(at + 1, at + 1)
+                pos = at + 2
+            end
+
+            out[n] = decode(table.concat(parts))
+        else
+            local at = s:find("[,}]", pos)
+
+            if at == nil then
+                error("unterminated array", 0)
+            end
+
+            local text = s:sub(pos, at - 1)
+
+            if text == "NULL" then
+                out[n] = NULL
+            else
+                out[n] = decode(text)
+            end
+
+            pos = at
+        end
+
+        c = s:sub(pos, pos)
+        pos = pos + 1
+
+        if c ~= "," then
+            return out, pos
+        end
+    end
+end
+
+local function array_of(decode)
+    return function(s)
+        local start = 1
+
+        if s:sub(1, 1) == "[" then
+            -- Explicit bounds such as [0:2]= come before the first brace.
+            start = (s:find("=", 1, true) or 0) + 1
+        end
+
+        if s:sub(start, start) ~= "{" then
+            return s
+        end
+
+        return (parse_array(s, start, decode))
+    end
+end
+
+types.decoders = {
+    [16] = decode_bool,
+    [17] = decode_bytea,
+    [20] = decode_integer,
+    [21] = decode_integer,
+    [23] = decode_integer,
+    [26] = decode_integer,
+    [114] = fromjson,
+    [700] = decode_float,
+    [701] = decode_float,
+    [1082] = decode_time,
+    [1114] = decode_time,
+    [1184] = decode_time,
+    [1700] = decode_numeric,
+    [3802] = fromjson,
+    -- Arrays.
+    [199] = array_of(fromjson),
+    [1000] = array_of(decode_bool),
+    [1001] = array_of(decode_bytea),
+    [1003] = array_of(identity),
+    [1005] = array_of(decode_integer),
+    [1007] = array_of(decode_integer),
+    [1009] = array_of(identity),
+    [1014] = array_of(identity),
+    [1015] = array_of(identity),
+    [1016] = array_of(decode_integer),
+    [1021] = array_of(decode_float),
+    [1022] = array_of(decode_float),
+    [1028] = array_of(decode_integer),
+    [1115] = array_of(decode_time),
+    [1182] = array_of(decode_time),
+    [1185] = array_of(decode_time),
+    [1231] = array_of(decode_numeric),
+    [2951] = array_of(identity),
+    [3807] = array_of(fromjson),
+}
+
+-- Encoding --------------------------------------------------------------
+
+local Array = {}
+
+local function time_text(v)
+    if to_instant = v.instant then
+        v = to_instant(v)
+    end
+
+    return `$(v:format("%Y-%m-%d %H:%M:%S")).$(string.format("%06d", v:nanos() // 1000))+00`
+end
+
+local function float_text(v)
+    if v ~= v then
+        return "NaN"
+    elseif v == math.huge then
+        return "Infinity"
+    elseif v == -math.huge then
+        return "-Infinity"
+    end
+
+    return tostring(v)
+end
+
+local function array_text(list)
+    local parts = {}
+
+    for i = 1, list.n or #list do
+        local v = list[i]
+        local t = type(v)
+
+        if v == nil or v == NULL then
+            parts[i] = "NULL"
+        elseif t == "number" then
+            parts[i] = math.type(v) == "float" and float_text(v) or tostring(v)
+        elseif t == "boolean" then
+            parts[i] = v and "t" or "f"
+        elseif t == "table" then
+            parts[i] = array_text(v)
+        else
+            local text = do
+                if t == "string" then
+                    provide v
+                end
+
+                if t == "vector" then
+                    provide `\\x$(string.transcode(v, "binary", "hex"))`
+                end
+
+                if t == "userdata" then
+                    provide time_text(v)
+                end
+
+                error(`cannot bind a value of type $t in an array`, 0)
+            end
+
+            local escaped = text:gsub('[\\"]', "\\%0")
+            parts[i] = `"$escaped"`
+        end
+    end
+
+    return `{$(table.concat(parts, ","))}`
+end
+
+types.Array = Array
+
+-- Returns the text of a parameter, a vector for one sent in binary, or nil
+-- for NULL.
+local function encode(v)
+    local t = type(v)
+
+    if t == "string" or t == "vector" then
+        return v
+    elseif t == "number" then
+        return math.type(v) == "float" and float_text(v) or tostring(v)
+    elseif t == "boolean" then
+        return v and "t" or "f"
+    elseif t == "nil" or v == NULL then
+        return nil
+    elseif t == "table" then
+        if getmetatable(v) == Array then
+            return array_text(v)
+        end
+
+        return tojson(v)
+    elseif t == "userdata" then
+        if ok, text = catch time_text(v) then
+            return text
+        end
+    end
+
+    error(`cannot bind a value of type $t as a parameter`, 0)
+end
+
+local function encode_all(n, ...)
+    if n == 0 then
+        return nil, false
+    end
+
+    local params = { ... }
+    local binary = false
+
+    for i = 1, n do
+        local p = encode(params[i])
+        params[i] = p
+        binary = binary or type(p) == "vector"
+    end
+
+    return params, binary
+end
+
+types.encode = encode
+types.encode_all = encode_all
+
+return types
